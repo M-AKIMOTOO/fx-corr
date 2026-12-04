@@ -490,10 +490,7 @@ fn ionosphere_corrects_injected_dispersive_voltage_without_changing_frequency_bi
                 );
                 if mode == "on" {
                     corrected = phases;
-                } else if !phased || tec_rate == 0.0 {
-                    // The synthesis diagnostics share the same midpoint phase
-                    // for constant TEC. With changing TEC they and yi-corr
-                    // are independently checked against the injected voltage.
+                } else {
                     assert!(
                         phases
                             .iter()
@@ -1476,14 +1473,38 @@ fn phased_raw_preserves_scan_length_across_nonzero_delay_seek() {
     let _ = fs::remove_dir_all(root);
 }
 
-#[test]
-fn phased_validation_runs_complete_three_station_workflow() {
-    if !Command::new("python3")
+fn have_validation_numpy() -> bool {
+    let ok = Command::new("python3")
         .args(["-c", "import numpy"])
         .status()
-        .is_ok_and(|status| status.success())
-    {
-        eprintln!("skipping phased-validation E2E because python3/numpy is unavailable");
+        .is_ok_and(|status| status.success());
+    if !ok {
+        eprintln!("skipping phased validation E2E because python3/numpy is unavailable");
+    }
+    ok
+}
+
+#[test]
+fn phased_raw_preserves_native_voltages_and_long_integration_sensitivity() {
+    if !have_validation_numpy() {
+        return;
+    }
+    let result = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/phased_vlbi.py"))
+        .arg(env!("CARGO_BIN_EXE_yi-phasedarray"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn phased_validation_runs_complete_three_station_workflow() {
+    if !have_validation_numpy() {
         return;
     }
 

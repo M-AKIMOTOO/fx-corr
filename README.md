@@ -335,24 +335,17 @@ The saved frequency-validation references retain their original gzip files.
 
 #### 目的と処理結果
 
-`yi-phasedarray` は、2局の観測電圧を相関するだけのプログラムではない。
-各局に yi-corr と同じ遅延・fringe・周波数グリッド補正を施した後、複素電圧を
-ベクトル和として加算し、再び時間領域の packed raw data に戻すソフトウェアである。
-出力は YAMAGU32 と YAMAGU34 を1本の仮想局 YAMAGU66 として後段の yi-corr に
-入力できる。単純な byte 加算、実数値の平均、相関スペクトルの足し算ではない。
-
-FFT 後の共通周波数グリッド上で、各局の補正済み複素電圧を
+`yi-phasedarray` は山口の YAMAGU32 と YAMAGU34 の電圧を同じ波面の到着時刻と位相に
+そろえて加算し、仮想局 YAMAGU66 の記録を作る。後段の VLBI 相関器では、この記録を
+1局の電圧として第3局と相関し、積分できる。共通 RF グリッド上の補正済み電圧を
+`X1c`、`X2c` とすると、出力は次の加重和である。
 
 ```text
-X1c(f,t) = X1(f,t) * D1(f,t) * F1(t)
-X2c(f,t) = X2(f,t) * D2(f,t) * F2(t)
 Y(f,t)   = w1 * X1c(f,t) + w2 * X2c(f,t)
 ```
 
-として計算する。`D` は integer/fractional delay と周波数傾斜、`F` は fringe-stop
-位相である。`Y` を Hermitian な実信号スペクトルとして inverse FFT し、選択した
-出力局と同じ bit/level/shuffle/sideband/rotation へ再量子化したものが
-`YAMAGU66_<TAG>.raw` である。
+この和を出力局の記録周波数へ戻し、逆 FFT と再量子化を経て
+`YAMAGU66_<TAG>.raw` に保存する。
 
 #### yi-corr と共通な部分、異なる部分
 
@@ -361,15 +354,14 @@ Y(f,t)   = w1 * X1c(f,t) + w2 * X2c(f,t)
 1. XML の process、station、terminal、clock、source、sideband、rotation を読む。
 2. `<station-name>_<YYYYDDDhhmmss>.raw` を解決する。
 3. 物理的な32-bit word境界を保ったまま shuffle と level map を使って復号する。
-4. read-align の整数 sample、frame ごとの整数追跡、fractional delay を適用する。
-5. LSB/USB を内部の共通規約へ正規化して real FFT を行う。
-6. rotation と band overlap を解決し、XML 周波数グリッドへ並べる。
-7. 幾何学遅延、clock polynomial、EOP、fringe stop を各局へ適用する。
+4. 幾何学遅延、局時計、指定した大気モデルから各 FFT の読み出し位置を求め、整数サンプル遅延を追跡する。LSB は共通の USB 規約へ変換する。
+5. FFT 前の各サンプルでフリンジ位相を回転する。各局の LO オフセットのうち1ビン未満の残差もここで補正する。
+6. FFT 後、整数ビン分の LO オフセットを共通 RF グリッドへ写し、両局の実測帯域が重なるビンを選ぶ。
+7. ビンごとの位相傾斜でサンプル未満の遅延を補正し、電離層モデル指定時はその分散位相も適用する。
 
-ここから yi-corr は `X1c * conj(X2c)` を積分して `.cor` を作る。一方
-yi-phasedarray は `w1*X1c + w2*X2c` を計算し、inverse FFT、sideband 復元、
-再量子化を行って新しい `.raw` を作る。この共通経路のため、yi-corr で正しく
-補正できない delay/rate/sideband/shuffle は yi-phasedarray でも正しくならない。
+yi-corr は `X1c * conj(X2c)` を積分して `.cor` を作る。yi-phasedarray は同じ
+電圧から加重和を作り、出力局の整数ビン配置、サンプルごとの LO 位相、sideband を復元して
+再量子化する。`--phased-diagnostics` の2局の自己相関と相互相関も同じ FFT を使う。
 
 #### 基準局と符号規約
 
@@ -385,6 +377,9 @@ yi-phasedarray は `w1*X1c + w2*X2c` を計算し、inverse FFT、sideband 復�
 後段の XML に仮想局を登録するときは `.raw.meta` の `reference_station` と
 `reference_ecef_m` を使い、packed data の読取りには `native_format_station`、
 `bit`、`level`、`shuffle_external`、`sideband`、`rotation_hz` を使う。
+yi-corr は入力 RAW に付属する `.raw.meta` からこれらの記録形式と開始サンプルを読み込む。
+途中から合成した RAW も元の scan epoch で第3局と相関できる。局位置と時計モデルは
+位相基準局のものを XML に設定する。
 
 #### 重みと出力量子化
 
@@ -468,7 +463,10 @@ sidecar の主要 field は次のとおりである。
 | Field | 用途 |
 |---|---|
 | `software_version` | 生成に使用した yi-phasedarray version |
+| `voltage_model` | 電圧の遅延・周波数補正方式を識別する値 |
+| `schedule` | 合成時に指定した XML。基準局の時計モデルの参照先 |
 | `epoch_utc/output_tag/source` | scan の時刻と天体 |
+| `first_sample` | `epoch_utc` から数えた最初の出力サンプルの番号。正確な開始時刻は `epoch_utc + first_sample / sampling_hz` |
 | `reference_station/reference_ecef_m` | 仮想局の位相・座標基準 |
 | `native_format_station` | packed-data format を継承した入力局 |
 | `sampling_hz/observing_frequency_mhz/rotation_hz` | 周波数規約 |
@@ -533,6 +531,11 @@ maser が4分割される、512 MHz band の反対側へ移る、spectrum が鏡
 4. `Vphased,H` が重み付き予測 `w1*V1H + w2*V2H` と高い coherence を持ち、
    component 単局より感度が改善するか確認する。
 5. input/phased ACF、closure phase、再量子化前後の scale も同時に確認する。
+
+回帰試験 `cargo test phased_raw_preserves_native_voltages_and_long_integration_sensitivity`
+は、既知の遅延・周波数ずれを与えた電圧から合成 RAW の振幅と位相を測る。
+さらに独立した受信機雑音を含む模擬3局データで、2 bit 再量子化後の120秒間の
+残留遅延、フリンジレート、コヒーレンス、単局に対する S/N 比を検証する。
 
 この完全な検査を自動化するのが後述の `--phased-validation` である。短基線
 Y32-Y34 の S/N が高いことだけでは、Y66-H の coherent gain を保証しない。110 m の
@@ -2152,23 +2155,19 @@ Rotation affects both:
 1. frequency placement of the sampled spectrum
 2. fringe/phase tracking associated with that frequency move
 
-The integer-bin shift is:
+For station `i` the offset from the common RF origin is split as follows.
 
 ```text
-rotation_bins = round(rotation_hz / df)
 df = sampling_rate / fft
+bins[i] = round(offset_hz[i] / df)
+residual_hz[i] = offset_hz[i] - bins[i] * df
 ```
 
-The exact shifted part is handled by moving FFT bins. Any non-integer residual
-is treated as a fringe/phase term:
-
-```text
-rotation_residual_hz = rotation_delta_hz - rotation_bins * df
-rotation_fringe_hz  = -rotation_residual_hz
-```
-
-For exact grid-aligned rotations such as `112 MHz` with `df=0.125 MHz`, the
-residual is zero.
+The sample oscillator mixes each residual onto the common grid before the FFT.
+The integer shift maps FFT bins and contributes a phase set by the frame's
+reference sample. The station clock model continues to determine sample delays.
+Synthesis reverses the frequency shift for the selected recording format. For
+an offset of `112 MHz` and `df=0.125 MHz` the residual is zero.
 
 #### All internal correlation is USB-normalized
 
@@ -2837,6 +2836,7 @@ state.
 
 | Version | Summary |
 |---|---|
+| `4.1.0` | Adds delay- and fringe-corrected phased-array voltage synthesis with metadata for downstream VLBI correlation. Preserves exact requested observation intervals for unequal-rate inputs by processing partial final FFT frames and normalizing by valid samples. |
 | `4.0.0` | Adds pre-FFT complex fringe rotation for accurate spectral-line correlations and short-window/integration controls for pulsar and FRB processing. Removes station-name-specific frequency-bin shifts and unused XCF implementation. Improves correlation hot-path memory reuse, read/decode reporting and sub-second timestamps. |
 | `3.12.0` | Correlates unequal station sampling rates using equal-duration native FFTs and the common RF band. Adds native delay tracking, FFT-origin phase alignment, per-station power normalization, narrow-band output metadata and synthetic containment tests. |
 | `3.10.5` | Writes `.info` as ordinary ZIP32/Deflate containing one UTF-8 `info.txt`, compatible with zipcat and zedit without renaming. Retains gzip reading in analysis/benchmark tools and provides a converter that preserves archived originals. |

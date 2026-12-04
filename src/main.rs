@@ -39,6 +39,7 @@ mod fringe;
 mod geom;
 mod ifile;
 mod input_pipeline;
+mod integration;
 mod model_diag;
 mod model_diag_output;
 mod model_sweep;
@@ -70,7 +71,9 @@ use args::{
 use cor::{
     epoch_to_yyyydddhhmmss, unix_seconds_to_yyyydddhhmmss, CorHeaderConfig, CorStation, CorWriter,
 };
-use corr_kernel::{accumulate_direct_acf_xcf, accumulate_direct_xcf, phase_to_f32};
+use corr_kernel::{
+    accumulate_direct_acf_xcf, accumulate_direct_xcf, phase_to_f32, sum_direct_voltages,
+};
 use plot::{plot_multi_series_f64_x, plot_series_f64_x, plot_series_with_x, BLUE, GREEN, RED};
 use pulsar::{FoldAccum, FoldProduct, PulsarRuntime};
 use utils::{
@@ -142,16 +145,6 @@ fn split_delay_to_integer_and_fractional(delay_seconds: f64, fs_hz: f64) -> (i64
     let integer_samples = (delay_seconds * fs_hz).round() as i64;
     let fractional_seconds = delay_seconds - (integer_samples as f64 / fs_hz);
     (integer_samples, fractional_seconds)
-}
-
-fn complete_fft_frame_count(duration_s: f64, fs_hz: f64, fft_len: usize) -> usize {
-    let frames = duration_s * fs_hz / fft_len as f64;
-    let nearest = frames.round();
-    if (frames - nearest).abs() <= 1e-6 {
-        nearest.max(0.0) as usize
-    } else {
-        frames.floor().max(0.0) as usize
-    }
 }
 
 fn display_whole_seconds(duration_s: f64) -> i64 {
@@ -265,7 +258,7 @@ mod correlation_hot_path_tests {
             let full = sign * 7.625 / cfg.fs;
             for anchor in [4.0, 8.0] {
                 let seek = sign * anchor / cfg.fs;
-                let d = compute_frame_delay_entry(2, &cfg, seek);
+                let d = compute_frame_delay_entry(2.5, &cfg, seek);
                 assert_eq!(d.full_rel_s, full);
                 let signed_read = (d.int1 - d.int2) as f64 / cfg.fs + d.frac1 - d.frac2;
                 assert_eq!(signed_read + seek, full);
@@ -879,8 +872,8 @@ fn xcf_phase_start_and_step(
     df_hz: f64,
     phase_delay1_s: f64,
     phase_delay2_s: f64,
-    start_bin1: isize,
-    start_bin2: isize,
+    start_bin1: f64,
+    start_bin2: f64,
 ) -> (Complex<f64>, Complex<f64>) {
     // Equivalent to rotating s1/s2 spectra independently and then forming
     // s1 * conj(s2).
@@ -891,21 +884,10 @@ fn xcf_phase_start_and_step(
     let two_pi_df = -2.0_f64 * std::f64::consts::PI * df_hz;
     let step1 = two_pi_df * phase_delay1_s;
     let step2 = two_pi_df * phase_delay2_s;
-    let phase_start_angle = step1 * start_bin1 as f64 - step2 * start_bin2 as f64;
+    let phase_start_angle = step1 * start_bin1 - step2 * start_bin2;
     let phase_step_angle = step1 - step2;
     let phase_start = Complex::from_polar(1.0_f64, phase_start_angle);
     let phase_step = Complex::from_polar(1.0_f64, phase_step_angle);
-    (phase_start, phase_step)
-}
-
-fn antenna_phase_start_and_step(
-    df_hz: f64,
-    phase_delay_s: f64,
-    start_bin: isize,
-) -> (Complex<f64>, Complex<f64>) {
-    let step_angle = -2.0_f64 * std::f64::consts::PI * df_hz * phase_delay_s;
-    let phase_start = Complex::from_polar(1.0_f64, step_angle * start_bin as f64);
-    let phase_step = Complex::from_polar(1.0_f64, step_angle);
     (phase_start, phase_step)
 }
 
@@ -982,12 +964,11 @@ impl DelayEvalConfig {
 }
 
 fn compute_frame_delay_entry(
-    frame_idx: usize,
+    midpoint_frames: f64,
     cfg: &DelayEvalConfig,
     d_seek_s: f64,
 ) -> FrameDelayEntry {
-    let (t_mid, full_rel_s, ionosphere_s_hz2) =
-        baseline_delay_at_frame_time(frame_idx as f64 + 0.5, cfg);
+    let (t_mid, full_rel_s, ionosphere_s_hz2) = baseline_delay_at_frame_time(midpoint_frames, cfg);
     let residual_s = full_rel_s - d_seek_s;
     let (tau1, tau2, fringe1, fringe2) = if cfg.residual_on_ant2 {
         (0.0, -residual_s, 0.0, -full_rel_s)
@@ -1498,13 +1479,13 @@ fn decode_shifted_frame_from_chunk(
     out: &mut [f32],
     scratch: &mut DecodeWindowScratch,
 ) -> Result<(), DynError> {
-    if out.len() != fft_len {
-        return Err("decode output length does not match fft length".into());
+    if out.len() > fft_len {
+        return Err("decode output length exceeds fft length".into());
     }
     let chunk_samples = (raw_chunk.len() * 8 / bit) as i128;
     let frame_start = frame_in_chunk as i128 * fft_len as i128;
     let needed_start = frame_start - int_shift as i128;
-    let needed_end = needed_start + fft_len as i128;
+    let needed_end = needed_start + out.len() as i128;
     let copy_start = needed_start.max(0);
     let copy_end = needed_end.min(chunk_samples);
     if copy_end <= copy_start {
@@ -1715,6 +1696,72 @@ fn find_station_input_file(data_dir: &Path, station: &str, tag: &str) -> Option<
         let path = data_dir.join(format!("{station}_{tag}.{extension}"));
         path.is_file().then_some(path)
     })
+}
+
+fn phased_input_metadata(path: &Path) -> Result<Option<String>, DynError> {
+    if path.extension().and_then(|s| s.to_str()) != Some("raw") {
+        return Ok(None);
+    }
+    let sidecar = path.with_extension("raw.meta");
+    match read_to_string(&sidecar) {
+        Ok(s) => Ok((meta_value(&s, "format") == Some("yi-phasedarray-raw-v1")).then_some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", sidecar.display()).into()),
+    }
+}
+
+/// The virtual station keeps its reference clock and position, but the bytes
+/// and LO belong to the recorder identified in the sidecar.
+fn use_phased_recording_format(
+    args: &mut args::Args,
+    prefix: &str,
+    meta: &str,
+    override_cli: bool,
+) -> Result<(), DynError> {
+    if !args.level.is_empty() && args.level.iter().all(|s| s.parse::<f64>().is_ok()) {
+        args.level = vec![args.level.join(",")];
+    }
+    args.shuffle_in = normalize_shuffle_args(&args.shuffle_in)?;
+    for (option, key) in [
+        (&mut args.bin, "bit"),
+        (&mut args.level, "level"),
+        (&mut args.shuffle_in, "shuffle_external"),
+        (&mut args.sideband, "sideband"),
+        (&mut args.rotation, "rotation_hz"),
+    ] {
+        let value =
+            meta_value(meta, key).ok_or_else(|| format!("phased metadata is missing {key}"))?;
+        let setting = format!("{prefix}:{value}");
+        if override_cli {
+            option.push(setting);
+        } else {
+            option.insert(0, setting);
+        }
+    }
+    Ok(())
+}
+
+/// Index of file sample zero relative to the current schedule epoch. Older
+/// RAW sidecars lack a sample origin and retain the original scan convention.
+fn phased_input_origin(meta: Option<&str>, epoch: (i64, f64), fs: f64) -> Result<i128, DynError> {
+    let Some(meta) = meta else {
+        return Ok(0);
+    };
+    let Some(first) = meta_value(meta, "first_sample") else {
+        return Ok(0);
+    };
+    let rate: f64 = meta_value(meta, "sampling_hz")
+        .ok_or("missing phased sampling_hz")?
+        .parse()?;
+    if !rate.is_finite() || (fs - rate).abs() > 1e-6 {
+        return Err(
+            format!("phased recording rate {rate} Hz differs from the configured {fs} Hz").into(),
+        );
+    }
+    let (sec, frac) =
+        cor::epoch_seconds_parts(meta_value(meta, "epoch_utc").ok_or("missing phased epoch_utc")?)?;
+    let epoch_samples = (((sec - epoch.0) as f64 + (frac - epoch.1)) * fs).round() as i128;
+    Ok(epoch_samples + first.parse::<u64>()? as i128)
 }
 
 fn resolve_input_paths(
@@ -3382,6 +3429,7 @@ fn cor_sector_count(path: &Path) -> Result<usize, DynError> {
 }
 
 const GAIN_PHASECAL_RESUME_FORMAT: &str = "yi-phasedarray-gain-phasecal-resume-v1";
+const PHASED_VOLTAGE_MODEL: &str = "pre-fft-fringe-native-lo-v1";
 
 #[derive(Clone, Debug)]
 struct GainPhasecalResume {
@@ -3584,6 +3632,7 @@ fn complete_phased_raw_product(
     }
     let text = read_to_string(&meta)?;
     if meta_value(&text, "format") != Some("yi-phasedarray-raw-v1")
+        || meta_value(&text, "voltage_model") != Some(PHASED_VOLTAGE_MODEL)
         || meta_value(&text, "output_tag") != Some(tag)
         || meta_value(&text, "virtual_station") != Some(phased_name)
     {
@@ -5017,6 +5066,10 @@ fn run_phased_validation_workflow(
         phased_corr_args.ant1_name_override = None;
         phased_corr_args.ant2_name_override = Some(phased_name.clone());
     }
+    // The reference station supplies coordinates and clock. The recorder LO,
+    // sideband, levels and bit order belong to the station selected for output.
+    let prefix = if reference_is_ant1 { "ant1" } else { "ant2" };
+    use_phased_recording_format(&mut phased_corr_args, prefix, &phased_meta, true)?;
     run_once(phased_corr_args, RunMode::Corr, cpu_threads, reader_core)?;
 
     let stream_label = phase_data.stream_label.as_deref().unwrap_or("phasedarray");
@@ -5251,6 +5304,19 @@ fn run_once(
         .or_else(|| if_d.as_ref().and_then(|d| d.fft))
         .unwrap_or(args::DEFAULT_FFT);
 
+    let ep_i = args
+        .epoch
+        .clone()
+        .or_else(|| selected_process.as_ref().map(|p| p.epoch.clone()))
+        .or_else(|| if_d.as_ref().and_then(|d| d.epoch.clone()))
+        .unwrap_or("2000".into());
+    let (a1p, a2p, _, input_tag) = resolve_input_paths(&args, &ep_i, if_d.as_deref())?;
+    let phased_inputs = [phased_input_metadata(&a1p)?, phased_input_metadata(&a2p)?];
+    for (meta, prefix) in phased_inputs.iter().zip(["ant1", "ant2"]) {
+        if let Some(meta) = meta {
+            use_phased_recording_format(&mut args, prefix, meta, false)?;
+        }
+    }
     let bit_a = args.bin.clone();
     let bit1_def = if_d.as_ref().and_then(|d| d.ant1_bit).unwrap_or(2);
     let bit2_def = if_d.as_ref().and_then(|d| d.ant2_bit).unwrap_or(2);
@@ -5361,13 +5427,6 @@ fn run_once(
         .as_ref()
         .and_then(|d| d.obsfreq_mhz)
         .unwrap_or(args.obsfreq);
-    let ep_i = args
-        .epoch
-        .clone()
-        .or_else(|| selected_process.as_ref().map(|p| p.epoch.clone()))
-        .or_else(|| if_d.as_ref().and_then(|d| d.epoch.clone()))
-        .unwrap_or("2000".into());
-    let (a1p, a2p, _, input_tag) = resolve_input_paths(&args, &ep_i, if_d.as_ref().map(|v| &**v))?;
     let input_source = selected_process
         .as_ref()
         .and_then(|process| process.object.as_deref())
@@ -5382,6 +5441,11 @@ fn run_once(
         a2p.display()
     );
     let (sector_epoch_s, sector_epoch_fraction) = cor::epoch_seconds_parts(&ep_i)?;
+    let epoch = (sector_epoch_s, sector_epoch_fraction);
+    let first_samples = [
+        phased_input_origin(phased_inputs[0].as_deref(), epoch, fs1)?,
+        phased_input_origin(phased_inputs[1].as_deref(), epoch, fs2)?,
+    ];
     let c_unix_base = sector_epoch_s + sector_epoch_fraction.round() as i64;
     let process_epoch_tag = unix_seconds_to_yyyydddhhmmss(c_unix_base)?;
     let ant1_ecef = if_d
@@ -5862,8 +5926,24 @@ fn run_once(
             bw,
         )?
     };
-    let rotation_bins1 = ((rot1 - output_offset_hz) / (fs / fft_len as f64)).round() as isize;
-    let rotation_bins2 = ((rot2 - output_offset_hz) / (fs / fft_len as f64)).round() as isize;
+    let df_hz = fs / fft_len as f64;
+    let rotation_bins1 = ((rot1 - output_offset_hz) / df_hz).round() as isize;
+    let rotation_bins2 = ((rot2 - output_offset_hz) / df_hz).round() as isize;
+    // Mix the sub-bin part of each physical LO onto the common grid before
+    // its FFT. An LO mismatch changes the voltage phase, not the sample delay.
+    let residual_hz = |rotation: f64, bins: isize| {
+        let offset = rotation - output_offset_hz;
+        let residual = offset - bins as f64 * df_hz;
+        if residual.abs() <= 4.0 * f64::EPSILON * offset.abs().max(df_hz) {
+            0.0
+        } else {
+            residual
+        }
+    };
+    let sub_bin_hz = [
+        residual_hz(rot1, rotation_bins1),
+        residual_hz(rot2, rotation_bins2),
+    ];
     if band_plan.unequal() || args.spectral_line {
         for (i, rotation) in [rot1 - output_offset_hz, rot2 - output_offset_hz]
             .into_iter()
@@ -5901,12 +5981,15 @@ fn run_once(
         )?
     } else {
         let half_bins = fft_len / 2;
-        let valid_start1 = rotation_bins1.max(0) as usize;
-        let valid_start2 = rotation_bins2.max(0) as usize;
-        let valid_end1 = rotation_bins1
+        // A measured band includes its lower RF edge and excludes its upper edge.
+        let first1 = rotation_bins1 + isize::from(sub_bin_hz[0] > 0.0);
+        let first2 = rotation_bins2 + isize::from(sub_bin_hz[1] > 0.0);
+        let valid_start1 = first1.max(0) as usize;
+        let valid_start2 = first2.max(0) as usize;
+        let valid_end1 = first1
             .saturating_add((fft_len1 / 2) as isize)
             .clamp(0, half_bins as isize) as usize;
-        let valid_end2 = rotation_bins2
+        let valid_end2 = first2
             .saturating_add((fft_len2 / 2) as isize)
             .clamp(0, half_bins as isize) as usize;
         let start = valid_start1.max(valid_start2);
@@ -5921,6 +6004,10 @@ fn run_once(
             a2s: start,
         }
     };
+    let raw_phase_bins = [
+        (ba.a1s as isize - rotation_bins1) as f64 - sub_bin_hz[0] / df_hz,
+        (ba.a2s as isize - rotation_bins2) as f64 - sub_bin_hz[1] / df_hz,
+    ];
     let out_grid = if (band_plan.unequal() && fs1 <= fs2)
         || (!band_plan.unequal() && rot1.abs() <= rot2.abs())
     {
@@ -6036,15 +6123,24 @@ fn run_once(
         }
     }
     let cli_skip_sec = args.skip;
-    let total_skip_sec = xml_skip_sec + cli_skip_sec;
+    let requested_start = xml_skip_sec + cli_skip_sec;
+    let process_window_sec = args.process_end(requested_start, xml_length_sec);
+    let total_skip_sec = requested_start
+        .max(first_samples[0] as f64 / fs1)
+        .max(first_samples[1] as f64 / fs2);
     let c_unix = c_unix_base
         .checked_add(total_skip_sec.round() as i64)
         .ok_or("process start time overflow")?;
     let c_tag = unix_seconds_to_yyyydddhhmmss(c_unix)?;
     let (o_dir, o_path) = resolve_output_layout(&args, &c_tag, run_mode)?;
-    let process_window_sec = args.process_end(total_skip_sec, xml_length_sec);
-    let total_samples1 = (f1_m.len() * 8) / bit1 as u64;
-    let total_samples2 = (f2_m.len() * 8) / bit2 as u64;
+    let file_samples = [
+        (f1_m.len() * 8) / bit1 as u64,
+        (f2_m.len() * 8) / bit2 as u64,
+    ];
+    // Delay models and RF oscillators use the scan epoch. A cropped virtual
+    // recording has its own file origin on that same sample timeline.
+    let total_samples1 = u64::try_from((first_samples[0] + file_samples[0] as i128).max(0))?;
+    let total_samples2 = u64::try_from((first_samples[1] + file_samples[1] as i128).max(0))?;
     let atmosphere_eval_first_s = total_skip_sec + model_time_offset_s.min(0.0);
     let atmosphere_eval_last_s = process_window_sec
         .unwrap_or((total_samples1 as f64 / fs1).min(total_samples2 as f64 / fs2))
@@ -6302,11 +6398,7 @@ fn run_once(
     if fx_start_cumulative_seek {
         println!("[info] FX integer seek mode: start-based cumulative sample seek enabled (YI_FX_START_SEEK=1)");
     }
-    let df_hz_for_align = fs / fft_len as f64;
-    let rotation_shift_hz_for_align = raw_ba.shift_bins as f64 * df_hz_for_align;
-    let rotation_fringe_hz_for_align = -((rot1 - rot2) - rotation_shift_hz_for_align);
-    let extra_delay_rate_sps_for_align =
-        (rotation_fringe_hz_for_align + rate_user_hz) / (obs_mhz * 1e6);
+    let extra_delay_rate_sps = rate_user_hz / (obs_mhz * 1e6);
     let (geom_delay_at_align_s, _geom_rate_at_align_sps, _geom_accel_at_align_sps2) =
         eval_geom_at_elapsed(read_align_ref_local_s)?;
     let align_t2 = read_align_ref_local_s * read_align_ref_local_s;
@@ -6325,7 +6417,7 @@ fn run_once(
     let read_align_delay_s = geom_delay_at_align_s
         + coarse_delay_s
         + delay_user_samples / fs
-        + extra_delay_rate_sps_for_align * read_align_ref_local_s
+        + extra_delay_rate_sps * read_align_ref_local_s
         + 0.5 * accel_user_sps2 * read_align_ref_local_s * read_align_ref_local_s
         + (clock2_align_s - clock1_align_s);
     let read_align_delay_samples = read_align_delay_s * fs;
@@ -6337,9 +6429,8 @@ fn run_once(
     // sample on the delayed side of the continuous model delay: ceil for positive
     // relative delay, floor for negative relative delay.
     //
-    // The remaining residual is corrected by the XCF frequency-domain phase
-    // slope and is not split into per-frame integer shifts in the sector
-    // read-align path.
+    // The shared frame model splits the remaining displacement into an
+    // integer sample selection and a fractional spectral phase slope.
     let init_delay_samples = if read_align_delay_samples >= 0.0 {
         read_align_delay_samples.ceil() as i64
     } else {
@@ -6405,8 +6496,38 @@ fn run_once(
     } else {
         requested_sec.min(available_sec)
     };
-    // Keep only complete FFT frames.
-    let total_f = complete_fft_frame_count(total_sec, fs, fft_len);
+    let frame_sec = fft_len as f64 / fs;
+    let frame_override = args
+        .integration_frames
+        .filter(|_| args.integration_rate_override.is_none());
+    let rate_source = if args.integration_rate_override.is_some() {
+        "solution override"
+    } else if frame_override.is_some() {
+        "--integration-frames"
+    } else {
+        "XML"
+    };
+    let output_hz = args
+        .integration_rate_override
+        .or_else(|| frame_override.map(|n| 1.0 / (n.get() as f64 * frame_sec)))
+        .or_else(|| if_d.as_ref().and_then(|d| d.output_sec))
+        .unwrap_or(1.0);
+    if !output_hz.is_finite() || output_hz <= 0.0 {
+        return Err(
+            format!("stream/output must be positive finite rate [Hz], got {output_hz}").into(),
+        );
+    }
+    let output_sec = 1.0 / output_hz;
+    let integration_plan = integration::IntegrationPlan::new(
+        total_sec,
+        fs,
+        fft_len,
+        output_sec,
+        frame_override.map(|n| n.get()),
+        band_plan.unequal(),
+    )?;
+    let total_f = integration_plan.frames;
+    let processed_sec = integration_plan.samples as f64 / fs;
     if (args.duration.is_some() || args.integration_frames.is_some() || args.spectral_line)
         && total_f == 0
     {
@@ -6420,16 +6541,13 @@ fn run_once(
         let base_mjd = geom::parse_epoch_to_mjd(&ep_i)?;
         atmosphere.validate_span(
             base_mjd + (total_skip_sec + model_time_offset_s.min(0.0)) / 86400.0,
-            base_mjd
-                + (total_skip_sec
-                    + total_f as f64 * fft_len as f64 / fs
-                    + model_time_offset_s.max(0.0))
-                    / 86400.0,
+            base_mjd + (total_skip_sec + processed_sec + model_time_offset_s.max(0.0)) / 86400.0,
         )?;
     }
     if total_sec > available_sec {
-        let output_samples1 = (total_f as u64).saturating_mul(fft_len1 as u64);
-        let output_samples2 = (total_f as u64).saturating_mul(fft_len2 as u64);
+        let [output_samples1, output_samples2] = band_plan
+            .ratios
+            .map(|ratio| integration_plan.samples.saturating_mul(ratio as u64));
         let eof_pad1 = start_s1
             .saturating_add(output_samples1)
             .saturating_sub(total_samples1);
@@ -6439,7 +6557,7 @@ fn run_once(
         println!(
             "[info] Requested scan-length preservation: mode={} {:.9}s output; EOF boundary padding ant1={} sample, ant2={} sample",
             run_mode.label(),
-            total_f as f64 * fft_len as f64 / fs,
+            processed_sec,
             eof_pad1,
             eof_pad2
         );
@@ -6504,11 +6622,10 @@ fn run_once(
     let correction_sign = -1.0f64; // Correct ant1 toward ant2 while geometric model is (ant2 - ant1).
     let geometric_rate_hz = correction_sign * geom_rate_at_start_sps * obs_mhz * 1e6;
     let clock_rate_hz = clock_rate_sps * obs_mhz * 1e6;
-    let df_hz = fs / fft_len as f64;
     let rotation_delta_hz = rot1 - rot2; // ant1 - ant2
-    let rotation_shift_hz = raw_ba.shift_bins as f64 * df_hz;
-    let rotation_residual_hz = rotation_delta_hz - rotation_shift_hz;
-    let rotation_fringe_hz = -rotation_residual_hz; // correction applied on ant1 toward ant2
+    let rotation_shift_hz = (rotation_bins1 - rotation_bins2) as f64 * df_hz;
+    let rotation_residual_hz = sub_bin_hz[0] - sub_bin_hz[1];
+    let rotation_fringe_hz = -rotation_residual_hz;
     let total_rate_hz = geometric_rate_hz + clock_rate_hz + rotation_fringe_hz + rate_user_hz;
     let overlap_bins = ba.a1e - ba.a1s;
     let bin_mhz = fs / fft_len as f64 / 1e6;
@@ -6519,12 +6636,12 @@ fn run_once(
         "rotation real-overlap mode"
     };
     let band_align_desc = format!(
-        "{}: frequency-shift after FFT: {} raw shift {} bins -> XML grid; {} raw shift 0 bins -> XML grid; integrate XML-grid[{}..{})",
-        rotation_mode_desc, a2_name, raw_ba.shift_bins, a1_name, ba.a1s, ba.a1e
+        "{}: native band separation {} bins (rounded), integrate RF grid [{}..{})",
+        rotation_mode_desc, raw_ba.shift_bins, ba.a1s, ba.a1e
     );
     let rotation_shift_desc = format!(
-        "FFT frequency-shift {} by {} bins onto XML-frequency grid",
-        a2_name, raw_ba.shift_bins
+        "{a1_name} {rotation_bins1:+} bins {:+.6} Hz, {a2_name} {rotation_bins2:+} bins {:+.6} Hz",
+        sub_bin_hz[0], sub_bin_hz[1]
     );
     let delay_model = "per-frame midpoint delay + integer/fractional correction";
 
@@ -6642,7 +6759,7 @@ fn run_once(
             ep_i,
             fft_len,
             total_f,
-            total_f as f64 * fft_len as f64 / fs
+            processed_sec
         );
     } else if is_phased_mode {
         println!("Starting phased array processing with the following arguments:");
@@ -6921,7 +7038,6 @@ fn run_once(
             );
         }
     }
-    let processed_sec = total_f as f64 * fft_len as f64 / fs;
     if !args.compact_logs {
         println!(
             "  length:     {:.6}s requested, {:.6}s processed",
@@ -6991,8 +7107,8 @@ fn run_once(
     // VSREC shuffle is defined on the original physical 32-bit word boundary.
     // Never bit-shift/repack the physical stream before applying that shuffle:
     // doing so redefines the word boundary and creates four spectral images.
-    // Read from the preceding native word and leave the remaining sample
-    // displacement to the normal integer/fractional delay correction.
+    // Decode from the preceding native word, then select the requested
+    // sample inside the decoded word.
     let start_s1_actual_samples = start_s1_samples / samples_per_word1 * samples_per_word1;
     let start_s2_actual_samples = start_s2_samples / samples_per_word2 * samples_per_word2;
     let start_s1_residual_samples = start_s1_samples as i128 - start_s1_actual_samples as i128;
@@ -7004,11 +7120,11 @@ fn run_once(
     let start_s1_bit = (start_s1_bits % 8) as u8;
     let start_s2_bit = (start_s2_bits % 8) as u8;
     println!(
-        "[info] Input start ant1: desired sample {} -> native word byte {} + bit {} (actual sample {}, delay residual {} sample)",
+        "[info] Input start ant1: desired sample {} -> native word byte {} + bit {} (word starts at sample {}, offset {} samples)",
         start_s1_samples, start_s1_byte, start_s1_bit, start_s1_actual_samples, start_s1_residual_samples
     );
     println!(
-        "[info] Input start ant2: desired sample {} -> native word byte {} + bit {} (actual sample {}, delay residual {} sample)",
+        "[info] Input start ant2: desired sample {} -> native word byte {} + bit {} (word starts at sample {}, offset {} samples)",
         start_s2_samples, start_s2_byte, start_s2_bit, start_s2_actual_samples, start_s2_residual_samples
     );
     if start_s1_residual_samples != 0 || start_s2_residual_samples != 0 {
@@ -7017,19 +7133,9 @@ fn run_once(
             start_s1_residual_samples, start_s2_residual_samples
         );
     }
-    // For time-resolved spectra the FFT starts at the requested sample inside
-    // the packed word. The reader aligns the I/O and crops the decoded word.
-    let sample_window = matches!(run_mode, RunMode::Corr)
-        && (args.duration.is_some()
-            || args.integration_frames.is_some()
-            || args.spectral_line
-            || total_skip_sec.fract() != 0.0
-            || if_d.as_ref().is_some_and(|d| d.pulsar.is_some()));
-    let (origin1, origin2) = if sample_window {
-        (start_s1_samples, start_s2_samples)
-    } else {
-        (start_s1_actual_samples, start_s2_actual_samples)
-    };
+    // Only the physical reads are word-aligned. Both FFTs and their LO
+    // phases start at the requested samples, including inside a packed word.
+    let (origin1, origin2) = (start_s1_samples, start_s2_samples);
     let d_seek = band_plan.time_difference(origin1, origin2);
     let d_seek_samples = if band_plan.unequal() {
         (d_seek * fs).round() as i128
@@ -7038,7 +7144,7 @@ fn run_once(
     };
 
     let helper = Arc::new(FftHelper::new(fft_len));
-    let frame_dt = fft_len as f64 / fs;
+    let frame_dt = frame_sec;
     // Keep integer/fractional shifts on baseline-relative delay only.
     let residual_on_ant2 = init_delay_samples >= 0;
     println!(
@@ -7060,7 +7166,7 @@ fn run_once(
         residual_base
     );
     let geom_delay_table_1s: Option<Arc<[GeomDelaySample]>> = gdi.as_ref().map(|v| {
-        let total_duration_sec = total_f as f64 * frame_dt + model_time_offset_s.abs();
+        let total_duration_sec = processed_sec + model_time_offset_s.abs();
 
         // Need extra guard points because rate/accel/jerk/snap are obtained
         // by finite differences from the 1-s geometric-delay grid.
@@ -7139,7 +7245,7 @@ fn run_once(
         Arc::from(table.into_boxed_slice())
     });
     let atmosphere_table_1s = if atmosphere.has_input() {
-        let duration = total_f as f64 * frame_dt;
+        let duration = processed_sec;
         let first_s = model_time_offset_s.min(0.0);
         let last_s = duration + model_time_offset_s.max(0.0);
         let mut times = vec![first_s, last_s];
@@ -7168,7 +7274,6 @@ fn run_once(
     } else {
         None
     };
-    let extra_delay_rate_sps = (rotation_fringe_hz + rate_user_hz) / (obs_mhz * 1e6);
     let extra_delay_accel_sps2 = accel_user_sps2;
     let geom_poly_order = match std::env::var("YI_GEOM_POLY_ORDER") {
         Ok(v) => {
@@ -7414,8 +7519,11 @@ fn run_once(
             println!(
                 "[geom-diag:warning] pnm-era-engineering is a sign-control path, not standard CIO-plus-ERA"
             );
-            let report =
-                model_diag_output::generate_model_diagnostics(&diagnostic_input, &diagnostic_path)?;
+            let report = model_diag_output::generate_model_diagnostics(
+                &diagnostic_input,
+                &diagnostic_path,
+                |i| integration_plan.frame_midpoint(i, fft_len) * frame_dt,
+            )?;
             println!(
                 "[geom-diag:time-origin] scan_elapsed_s=0_is_first_data_timestamp frame_midpoint_is_model_evaluation_only data_and_model_times_are_reported_separately"
             );
@@ -7433,8 +7541,11 @@ fn run_once(
                 let total_phase_obs = checkpoint.total.phase_derivatives(obs_mhz * 1.0e6);
                 let total_phase_carrier = checkpoint.total.phase_derivatives(carrier_hz);
                 let phase_coeff = checkpoint.total.phase_polynomial_deg(obs_mhz * 1.0e6);
-                let applied =
-                    compute_frame_delay_entry(checkpoint.frame_idx, &delay_cfg, delay_cfg.d_seek);
+                let applied = compute_frame_delay_entry(
+                    integration_plan.frame_midpoint(checkpoint.frame_idx, fft_len),
+                    &delay_cfg,
+                    delay_cfg.d_seek,
+                );
                 let applied_minus_exact_s = applied.full_rel_s - checkpoint.total.delay_s;
                 println!(
                     "[geom-diag:checkpoint] point={} frame_idx={} scan_elapsed_s={:.9} data_elapsed_process_s={:.9} data_mjd_utc={:.12} model_elapsed_process_s={:.9} model_mjd_utc={:.12} geom_sample={:+.17e} geom_rate_sample_s={:+.17e} geom_accel_sample_s2={:+.17e} geom_jerk_sample_s3={:+.17e} geom_snap_sample_s4={:+.17e}",
@@ -7570,9 +7681,14 @@ fn run_once(
         )?;
         let dump_secs = processed_sec.ceil().max(1.0) as usize;
         for sec in 0..=dump_secs {
-            let frame_idx = ((sec as f64) / frame_dt).round() as usize;
-            let frame_idx = frame_idx.min(total_f.saturating_sub(1));
-            let d = compute_frame_delay_entry(frame_idx, &delay_cfg, delay_cfg.d_seek);
+            let midpoint = if total_f > 0 {
+                let frame_idx =
+                    integration_plan.frame_near_sample((sec as f64 * fs).round() as u64, fft_len);
+                integration_plan.frame_midpoint(frame_idx, fft_len)
+            } else {
+                0.5
+            };
+            let d = compute_frame_delay_entry(midpoint, &delay_cfg, delay_cfg.d_seek);
             let model_sec = (d.t_mid_s - total_skip_sec).floor().max(0.0) as usize;
             let (model_rate, model_accel, model_jerk, model_snap) = if let Some(table) =
                 delay_cfg.geom_delay_table_1s.as_deref()
@@ -7710,7 +7826,6 @@ fn run_once(
             let dbg_path = debug_dir.join(format!("debug_{}.log", c_tag));
             println!("[info] Debug log: {}", dbg_path.display());
             let mut w = BufWriter::new(File::create(&dbg_path)?);
-            let processed_sec = total_f as f64 * fft_len as f64 / fs;
             writeln!(w, "# phased_array debug log")?;
             writeln!(
                 w,
@@ -7782,8 +7897,8 @@ fn run_once(
                 ba.a2s + ba.a1e.saturating_sub(ba.a1s),
                 rotation_bins1,
                 rotation_bins2,
-                ba.a1s as isize - rotation_bins1,
-                ba.a2s as isize - rotation_bins2,
+                raw_phase_bins[0],
+                raw_phase_bins[1],
                 ba.a1s,
                 ba.a2s,
                 ba.a1e.saturating_sub(ba.a1s)
@@ -7823,58 +7938,23 @@ fn run_once(
         } else {
             None
         };
-        let frame_sec = fft_len as f64 / fs;
-        let frame_override = args
-            .integration_frames
-            .filter(|_| args.integration_rate_override.is_none());
-        let rate_source = if args.integration_rate_override.is_some() {
-            "solution override"
-        } else if frame_override.is_some() {
-            "--integration-frames"
-        } else {
-            "XML"
-        };
-        let output_hz = args
-            .integration_rate_override
-            .or_else(|| frame_override.map(|n| 1.0 / (n.get() as f64 * frame_sec)))
-            .or_else(|| if_d.as_ref().and_then(|d| d.output_sec))
-            .unwrap_or(1.0);
-
-        if !output_hz.is_finite() || output_hz <= 0.0 {
-            return Err(format!(
-                "stream/output must be positive finite rate [Hz], got {}",
-                output_hz
-            )
-            .into());
-        }
-
-        let output_sec = 1.0 / output_hz;
-        let frames_per_sector = frame_override.map_or_else(
-            || (output_sec / frame_sec).round().max(1.0) as usize,
-            |n| n.get(),
-        );
-        let sector_count = total_f.div_ceil(frames_per_sector);
+        let sectors = &integration_plan.sectors;
+        let sector_count = sectors.len();
         let sector_hint = i32::try_from(sector_count).map_err(|_| {
             "too many sectors for the .cor format; shorten the window or increase the integration"
         })?;
-        let actual_output_sec = frames_per_sector as f64 * frame_sec;
-        let data_duration_s = total_f as f64 * frame_sec;
-        let mut sec_counts = Vec::with_capacity(sector_count);
-        let mut remaining = total_f;
-        while remaining > 0 {
-            let nf = remaining.min(frames_per_sector);
-            sec_counts.push(nf);
-            remaining -= nf;
-        }
+        let actual_output_sec = integration_plan.period_s;
+        let sec_counts: Vec<_> = sectors.iter().map(|s| s.frame_count(fft_len)).collect();
         println!(
-            "[info] Output integration: {} requested {:.9} Hz ({:.9} s), actual {:.9} s/sector, frames/sector {}, sectors {} (data duration {:.9} s)",
+            "[info] Output integration: {} requested {:.9} Hz ({:.9} s), nominal {:.9} s/sector, sectors {} (data duration {:.9} s; {} FFT frames including {} partial)",
             rate_source,
             output_hz,
             output_sec,
             actual_output_sec,
-            frames_per_sector,
-            sec_counts.len(),
-            data_duration_s
+            sector_count,
+            processed_sec,
+            total_f,
+            sectors.iter().filter(|s| s.samples % fft_len as u64 != 0).count()
         );
         let dp1 = Arc::new(build_decode_plan(bit1, sh1.as_ref(), levels1.as_ref())?);
         let dp2 = Arc::new(build_decode_plan(bit2, sh2.as_ref(), levels2.as_ref())?);
@@ -8190,7 +8270,7 @@ fn run_once(
         let mut ql_fringe_acc = ql_fringe_dir
             .as_ref()
             .map(|_| vec![Complex::new(0.0_f64, 0.0_f64); cor_bins_total]);
-        let mut ql_fringe_frames = 0usize;
+        let mut ql_fringe_samples = 0_u64;
         let mut ql_fringe_start_offset_s = 0.0_f64;
         let mut ql_fringe_index = 0usize;
 
@@ -8208,9 +8288,17 @@ fn run_once(
             "[info] I/O prefetch: bounded streaming reader (chunk={} frames, ready={} chunks, reusable-slots={})",
             io_chunk_frames, paired_ready_capacity, paired_ready_capacity + 2
         );
-        let read_align_first = compute_frame_delay_entry(0, &delay_cfg, d_seek);
+        let read_align_first = compute_frame_delay_entry(
+            integration_plan.frame_midpoint(0, fft_len),
+            &delay_cfg,
+            d_seek,
+        );
         let read_align_last_frame = total_f.saturating_sub(1);
-        let read_align_last = compute_frame_delay_entry(read_align_last_frame, &delay_cfg, d_seek);
+        let read_align_last = compute_frame_delay_entry(
+            integration_plan.frame_midpoint(read_align_last_frame, fft_len),
+            &delay_cfg,
+            d_seek,
+        );
         let read_align_drift_samples =
             (read_align_last.full_rel_s - read_align_first.full_rel_s).abs() * fs;
         let sector_readalign_threshold_samples = ((fft_len as f64) * 0.25).max(128.0);
@@ -8243,8 +8331,7 @@ fn run_once(
         }
         let mut io_sectors = Vec::with_capacity(sector_count);
         let mut grid_phases = Vec::new();
-        let mut sector_start_frame = 0usize;
-        for &nf in &sec_counts {
+        for &sector in sectors {
             // Track the sector-level read anchor using the delay at the sector midpoint.
             // The remaining per-frame residual is split into integer + fractional
             // parts relative to this sector d_seek.
@@ -8255,7 +8342,7 @@ fn run_once(
             // d_seek.  Otherwise the read branch silently changes at the
             // +/-0.5 sample boundaries even though the log says fixed-process.
             let sector_d_seek_samples = if use_sector_readalign {
-                let mid = sector_start_frame + nf / 2;
+                let mid = sector.frame_midpoint(sector.frame_count(fft_len) / 2, fft_len);
                 let delay = compute_frame_delay_entry(mid, &delay_cfg, delay_cfg.d_seek);
                 (delay.full_rel_s * fs).round() as i128
             } else {
@@ -8267,8 +8354,11 @@ fn run_once(
                 0
             };
 
-            let mut sector_s1 = origin1 as i128 + sector_start_frame as i128 * fft_len1 as i128;
-            let mut sector_s2 = origin2 as i128 + sector_start_frame as i128 * fft_len2 as i128;
+            let [offset1, offset2] = band_plan
+                .ratios
+                .map(|ratio| sector.start_sample as i128 * ratio as i128);
+            let mut sector_s1 = origin1 as i128 + offset1;
+            let mut sector_s2 = origin2 as i128 + offset2;
             if use_sector_readalign {
                 if residual_on_ant2 {
                     sector_s2 += if band_plan.unequal() {
@@ -8287,46 +8377,27 @@ fn run_once(
             if sector_s1 < 0 || sector_s2 < 0 {
                 return Err(format!(
                     "negative sector read start: ant1={} ant2={} sector_frame={}",
-                    sector_s1, sector_s2, sector_start_frame
+                    sector_s1, sector_s2, sector.first_frame
                 )
                 .into());
             }
             let logical = [sector_s1 as u64, sector_s2 as u64];
-            let (starts, samples, origins) = if sample_window {
-                // Each shifted FFT may span an integration boundary. Crop only at the recording edges.
-                ([0; 2], [total_samples1, total_samples2], logical)
-            } else {
-                let starts = [
-                    logical[0] / samples_per_word1 * samples_per_word1,
-                    logical[1] / samples_per_word2 * samples_per_word2,
-                ];
-                let samples = [
-                    nf as u64 * fft_len1 as u64 + samples_per_word1,
-                    nf as u64 * fft_len2 as u64 + samples_per_word2,
-                ];
-                (starts, samples, [0; 2])
-            };
-            let anchors = [starts[0] + origins[0], starts[1] + origins[1]];
             io_sectors.push(input_pipeline::Sector {
-                frames: nf,
-                starts,
-                samples,
-                origins,
-                d_seek: band_plan.time_difference(anchors[0], anchors[1]),
+                integration: sector,
+                starts: [0; 2],
+                samples: file_samples,
+                origins: [sector_s1 - first_samples[0], sector_s2 - first_samples[1]],
+                d_seek: band_plan.time_difference(logical[0], logical[1]),
             });
-            if (band_plan.unequal() || sample_window)
-                && !rotation_hermitian_mode
-                && rotation_bins1 != rotation_bins2
-            {
+            if rotation_bins1 != rotation_bins2 {
                 // A whole native FFT advances the LO phase by an integer number of cycles.
                 let ant = if residual_on_ant2 { 0 } else { 1 };
                 grid_phases.push(band_plan.grid_phase(
                     ant,
-                    anchors[ant],
+                    logical[ant],
                     rotation_bins2 - rotation_bins1,
                 ));
             }
-            sector_start_frame += nf;
         }
         if args.read_batch_mib != 0 {
             println!(
@@ -8361,8 +8432,8 @@ fn run_once(
                 df_hz,
                 d.frac1,
                 d.frac2,
-                ba.a1s as isize - rotation_bins1,
-                ba.a2s as isize - rotation_bins2,
+                raw_phase_bins[0],
+                raw_phase_bins[1],
             );
             if let Some(correction) = args.multiband_correction.as_ref() {
                 let (extra_phase, extra_step) = correction.phase_start_and_step(
@@ -8384,16 +8455,24 @@ fn run_once(
             fft_len1,
             rotation_bins1,
             half,
-            !write_raw && !residual_on_ant2,
+            !residual_on_ant2 || sub_bin_hz[0] != 0.0,
         );
         let grid_map2 = build_fft_xml_grid_map(
             fft_len2,
             rotation_bins2,
             half,
-            !write_raw && residual_on_ant2,
+            residual_on_ant2 || sub_bin_hz[1] != 0.0,
         );
         let direct_src1 = contiguous_fft_src_start(&grid_map1, ba.a1s, overlap_len);
         let direct_src2 = contiguous_fft_src_start(&grid_map2, ba.a2s, overlap_len);
+        let native_rotation_bins = match out_grid {
+            OutputGrid::Ant1 => rotation_bins1,
+            OutputGrid::Ant2 => rotation_bins2,
+        };
+        let native_start = usize::try_from(output_start as isize - native_rotation_bins)
+            .ok()
+            .filter(|&k| k <= half - overlap_len);
+        let direct_beam = direct_src1.zip(direct_src2).zip(native_start);
         match (direct_src1, direct_src2) {
             (Some(src1), Some(src2)) => println!(
                 "[info] Correlation grid path: direct contiguous FFT bins (src starts {}, {})",
@@ -8425,8 +8504,8 @@ fn run_once(
                 ba.a2s + ba.a1e.saturating_sub(ba.a1s),
                 rotation_bins1,
                 rotation_bins2,
-                ba.a1s as isize - rotation_bins1,
-                ba.a2s as isize - rotation_bins2,
+                raw_phase_bins[0],
+                raw_phase_bins[1],
                 ba.a1s,
                 ba.a2s,
                 ba.a1e.saturating_sub(ba.a1s)
@@ -8471,62 +8550,9 @@ fn run_once(
                 if reader_core.is_some() { "I/O CPU reserved" } else { "CPU affinity disabled" }
             );
         }
-        // Retain one workspace per compute worker across every input block.
-        // RAW without diagnostics allocates no power/visibility arrays.
-        struct RawThreadAccum {
-            f1: Vec<f32>,
-            f2: Vec<f32>,
-            s1: Vec<Complex<f32>>,
-            s2: Vec<Complex<f32>>,
-            cb: Vec<Complex<f32>>,
-            out_t: Vec<f32>,
-            fft_scratch: FftScratch,
-            dw1: DecodeWindowScratch,
-            dw2: DecodeWindowScratch,
-            pow_ph: Vec<f64>,
-            pow_11: Vec<f64>,
-            pow_12: Vec<Complex<f64>>,
-            pow_22: Vec<f64>,
-            acc_ph: Vec<f64>,
-            acc_11: Vec<f64>,
-            acc_12: Vec<Complex<f64>>,
-            acc_22: Vec<f64>,
-        }
-        let half = fft_len / 2 + 1;
         let worker_count = cpu_threads
             .min(io_chunk_frames)
             .min(sec_counts.iter().copied().max().unwrap_or(0));
-        let mut raw_workers: Vec<_> = (0..if write_raw { worker_count } else { 0 })
-            .map(|_| {
-                let real_acc = |enabled| if enabled { vec![0.0; half] } else { Vec::new() };
-                let complex_acc = || {
-                    if need_xcf_products {
-                        vec![Complex::new(0.0, 0.0); half]
-                    } else {
-                        Vec::new()
-                    }
-                };
-                RawThreadAccum {
-                    f1: vec![0.0; fft_len],
-                    f2: vec![0.0; fft_len],
-                    s1: vec![Complex::new(0.0, 0.0); half],
-                    s2: vec![Complex::new(0.0, 0.0); half],
-                    cb: vec![Complex::new(0.0, 0.0); half],
-                    out_t: vec![0.0; fft_len],
-                    fft_scratch: helper.make_scratch(),
-                    dw1: DecodeWindowScratch::new(),
-                    dw2: DecodeWindowScratch::new(),
-                    pow_ph: real_acc(need_phased_products),
-                    pow_11: real_acc(need_acf_products),
-                    pow_12: complex_acc(),
-                    pow_22: real_acc(need_acf_products),
-                    acc_ph: real_acc(need_phased_products),
-                    acc_11: real_acc(need_acf_products),
-                    acc_12: complex_acc(),
-                    acc_22: real_acc(need_acf_products),
-                }
-            })
-            .collect();
         let quantize_plan = if write_raw {
             Some(QuantizePlan::new(bit_out, &levels_out, &output_shuffle)?)
         } else {
@@ -8538,15 +8564,33 @@ fn run_once(
         let tracked = usize::from(residual_on_ant2);
         let reference = 1 - tracked;
         let station_names = [a1_name, a2_name];
+        let format_station = match out_grid {
+            OutputGrid::Ant1 => 0,
+            OutputGrid::Ant2 => 1,
+        };
+        let reference_start_s =
+            [origin1, origin2][reference] as f64 / band_plan.sampling_hz[reference];
+        let native_mixer: Vec<_> = if write_raw && sub_bin_hz[format_station] != 0.0 {
+            (0..fft_len)
+                .map(|i| {
+                    let cycles =
+                        -sub_bin_hz[format_station] * (i as f64 - fft_len as f64 * 0.5) / fs;
+                    phase_to_f32(Complex::from_polar(
+                        2.0 / fft_len as f64,
+                        std::f64::consts::TAU * cycles,
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let tracked_fft_len = band_plan.fft[tracked];
         let real_fft_len = band_plan.fft[reference];
-        let real_fft = (!write_raw).then(|| {
-            if real_fft_len == fft_len {
-                Arc::clone(&helper)
-            } else {
-                Arc::new(FftHelper::new(real_fft_len))
-            }
-        });
+        let real_fft = if real_fft_len == fft_len {
+            Arc::clone(&helper)
+        } else {
+            Arc::new(FftHelper::new(real_fft_len))
+        };
         let fringe_rate_scale_hz =
             fringe_reference_hz + [lo1_hz - a1_data_low * 1e6, lo2_hz - a2_data_low * 1e6][tracked];
         let fringe_ionosphere_cycles = if ionosphere_phase_basis.is_some() {
@@ -8555,8 +8599,9 @@ fn run_once(
         } else {
             0.0
         };
-        let signed_inverse_fft_len = [-1.0, 1.0][tracked] / tracked_fft_len as f64;
+        let fringe_sign = [-1.0, 1.0][tracked];
         struct ThreadAccum {
+            beam: Option<utils::BeamInverse>,
             acc_ph: Vec<f64>,
             acc_11: Vec<f64>,
             acc_12: Vec<Complex<f64>>,
@@ -8567,6 +8612,7 @@ fn run_once(
             real_spectrum: Vec<Complex<f32>>,
             fft_scratch: FftScratch,
             fringe_fft: utils::FringeFft,
+            reference_mixer: Option<utils::FringeFft>,
             dw1: DecodeWindowScratch,
             dw2: DecodeWindowScratch,
             timing_decode_s: f64,
@@ -8575,15 +8621,19 @@ fn run_once(
             timing_samples: usize,
         }
         let half = fft_len / 2 + 1;
-        let mut corr_workers: Vec<_> = if let Some(real_fft) = real_fft.as_ref() {
+        let mut workers: Vec<_> = {
             statusln!(
                 "[corr] pre-FFT complex fringe rotation at {fringe_reference_hz:.3} Hz, tracking {}",
                 station_names[tracked]
             );
-            let fringe_fft_plan =
-                rustfft::FftPlanner::<f32>::new().plan_fft_forward(tracked_fft_len);
+            let mut planner = rustfft::FftPlanner::<f32>::new();
+            let fringe_fft_plan = planner.plan_fft_forward(tracked_fft_len);
+            let reference_plan =
+                (sub_bin_hz[reference] != 0.0).then(|| planner.plan_fft_forward(real_fft_len));
             (0..worker_count)
                 .map(|_| ThreadAccum {
+                    beam: write_raw
+                        .then(|| utils::BeamInverse::new(&helper, !native_mixer.is_empty())),
                     acc_ph: if need_phased_products {
                         vec![0.0; half]
                     } else {
@@ -8608,8 +8658,15 @@ fn run_once(
                     f1: vec![0.0_f32; fft_len1],
                     f2: vec![0.0_f32; fft_len2],
                     real_spectrum: vec![Complex::new(0.0_f32, 0.0_f32); real_fft_len / 2 + 1],
-                    fft_scratch: real_fft.make_forward_scratch(),
+                    fft_scratch: if write_raw {
+                        helper.make_scratch()
+                    } else {
+                        real_fft.make_forward_scratch()
+                    },
                     fringe_fft: utils::FringeFft::new(Arc::clone(&fringe_fft_plan)),
+                    reference_mixer: reference_plan
+                        .as_ref()
+                        .map(|p| utils::FringeFft::new(Arc::clone(p))),
                     dw1: DecodeWindowScratch::new(),
                     dw2: DecodeWindowScratch::new(),
                     timing_decode_s: 0.0,
@@ -8618,8 +8675,6 @@ fn run_once(
                     timing_samples: 0,
                 })
                 .collect()
-        } else {
-            Vec::new()
         };
         for _ in 0..block_count {
             let timing_recv_start = Instant::now();
@@ -8627,6 +8682,7 @@ fn run_once(
             let block_wait_s = timing_recv_start.elapsed().as_secs_f64();
             timing_recv_wait_s += block_wait_s;
             let si = block.sector;
+            let integration = sectors[si];
             let nf = block.delays.len();
             let last_chunk = block.frame + nf == sec_counts[si];
             if args.buffer_seconds.is_some()
@@ -8665,8 +8721,8 @@ fn run_once(
                             d.t_mid_s,
                             obs_mhz,
                             fr_mix_deg,
-                            ba.a1s as isize - rotation_bins1,
-                            ba.a2s as isize - rotation_bins2,
+                            raw_phase_bins[0],
+                            raw_phase_bins[1],
                             ba.a1s,
                             ba.a2s
                         );
@@ -8714,182 +8770,12 @@ fn run_once(
             let produced = synth_produced_chunks.load(Ordering::Relaxed);
             let consumed = synth_consumed_chunks;
             synth_queue_hwm = synth_queue_hwm.max(produced.saturating_sub(consumed));
-            let sector_failures = AtomicUsize::new(0);
             let timing_compute_start = Instant::now();
-            let (batch_ph, batch_11, batch_12, batch_22, batch_fold) = if write_raw {
-                let half = fft_len / 2 + 1;
-                raw_encoded.resize(nf * bpf_o, 0);
-                let active = raw_workers.len().min(nf);
-                let frames_per_worker = nf.div_ceil(active);
-                let process_raw_frame =
-                    |st: &mut RawThreadAccum, i: usize, out_f: &mut [u8]| -> Result<(), DynError> {
-                        let d = frame_delays[i];
-                        decode_shifted_frame_from_chunk(
-                            raw1,
-                            sector_sample_start1,
-                            i,
-                            fft_len,
-                            bit1,
-                            samples_per_word1,
-                            &dp1,
-                            lsb1,
-                            d.int1 - block.offsets[0],
-                            &mut st.f1,
-                            &mut st.dw1,
-                        )?;
-                        decode_shifted_frame_from_chunk(
-                            raw2,
-                            sector_sample_start2,
-                            i,
-                            fft_len,
-                            bit2,
-                            samples_per_word2,
-                            &dp2,
-                            lsb2,
-                            d.int2 - block.offsets[1],
-                            &mut st.f2,
-                            &mut st.dw2,
-                        )?;
-                        helper.forward_r2c_process_with_scratch(
-                            &mut st.f1,
-                            &mut st.s1,
-                            &mut st.fft_scratch,
-                        )?;
-                        helper.forward_r2c_process_with_scratch(
-                            &mut st.f2,
-                            &mut st.s2,
-                            &mut st.fft_scratch,
-                        )?;
-                        // The inverse FFT destroys cb; reset bins outside the overlap as well.
-                        st.cb.fill(Complex::new(0.0, 0.0));
-                        let (mut phase1, step1) = antenna_phase_start_and_step(
-                            df_hz,
-                            d.frac1,
-                            ba.a1s as isize - rotation_bins1,
-                        );
-                        let (mut phase2, step2) = antenna_phase_start_and_step(
-                            df_hz,
-                            d.frac2,
-                            ba.a2s as isize - rotation_bins2,
-                        );
-                        // Map, correct and combine each bin once, without intermediate spectra.
-                        for k in 0..overlap_len {
-                            let bin = output_start + k;
-                            let extra_phase = ionosphere_bin_phase(d, bin);
-                            let (iono1, iono2) = if residual_on_ant2 {
-                                (Complex::new(1.0, 0.0), extra_phase.conj())
-                            } else {
-                                (extra_phase, Complex::new(1.0, 0.0))
-                            };
-                            let z1 = mapped_fft_bin(&st.s1, &grid_map1, ba.a1s + k)
-                                * d.fr_lo1
-                                * phase_to_f32(phase1 * iono1);
-                            let z2 = mapped_fft_bin(&st.s2, &grid_map2, ba.a2s + k)
-                                * d.fr_lo2
-                                * phase_to_f32(phase2 * iono2);
-                            let beam = z1 * w1 as f32 + z2 * w2 as f32;
-                            st.cb[bin] = beam;
-                            if need_phased_products {
-                                st.pow_ph[bin] = beam.norm_sqr() as f64;
-                            }
-                            if need_acf_products {
-                                st.pow_11[bin] = z1.norm_sqr() as f64;
-                                st.pow_22[bin] = z2.norm_sqr() as f64;
-                            }
-                            if need_xcf_products {
-                                let value = z1 * z2.conj();
-                                st.pow_12[bin] = Complex::new(value.re as f64, value.im as f64);
-                            }
-                            phase1 *= step1;
-                            phase2 *= step2;
-                        }
-                        // Preserve unprojected diagnostic powers before projecting real DC/Nyquist.
-                        st.cb[0].im = 0.0;
-                        if fft_len % 2 == 0 {
-                            st.cb[fft_len / 2].im = 0.0;
-                        }
-                        helper.inverse_c2r_process_with_scratch(
-                            &mut st.cb,
-                            &mut st.out_t,
-                            &mut st.fft_scratch,
-                        )?;
-                        if output_lsb_restore {
-                            for odd in st.out_t.iter_mut().skip(1).step_by(2) {
-                                *odd = -*odd;
-                            }
-                        }
-                        quantize_plan
-                            .as_ref()
-                            .unwrap()
-                            .quantise_into(&st.out_t, out_f)?;
-                        // Commit diagnostics only after a complete, successful frame.
-                        if need_phased_products || need_acf_products || need_xcf_products {
-                            for k in output_start..output_start + overlap_len {
-                                if need_phased_products {
-                                    st.acc_ph[k] += st.pow_ph[k];
-                                }
-                                if need_acf_products {
-                                    st.acc_11[k] += st.pow_11[k];
-                                    st.acc_22[k] += st.pow_22[k];
-                                }
-                                if need_xcf_products {
-                                    st.acc_12[k] += st.pow_12[k];
-                                }
-                            }
-                        }
-                        Ok(())
-                    };
-                raw_workers[..active]
-                    .par_iter_mut()
-                    .zip(raw_encoded.par_chunks_mut(frames_per_worker * bpf_o))
-                    .enumerate()
-                    .for_each(|(worker, (st, bytes))| {
-                        st.acc_ph.fill(0.0);
-                        st.acc_11.fill(0.0);
-                        st.acc_12.fill(Complex::new(0.0, 0.0));
-                        st.acc_22.fill(0.0);
-                        for (frame, out_f) in bytes.chunks_exact_mut(bpf_o).enumerate() {
-                            let i = worker * frames_per_worker + frame;
-                            if process_raw_frame(st, i, out_f).is_err() {
-                                out_f.fill(0);
-                                sector_failures.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
-                let used = nf.div_ceil(frames_per_worker);
-                let batch_real = |get: fn(&RawThreadAccum) -> &Vec<f64>, enabled: bool| {
-                    let mut acc = if enabled { vec![0.0; half] } else { Vec::new() };
-                    for st in &raw_workers[..used] {
-                        for (a, b) in acc.iter_mut().zip(get(st)) {
-                            *a += b;
-                        }
-                    }
-                    acc
-                };
-                let batch_ph = batch_real(|st| &st.acc_ph, need_phased_products);
-                let batch_11 = batch_real(|st| &st.acc_11, need_acf_products);
-                let batch_22 = batch_real(|st| &st.acc_22, need_acf_products);
-                let mut batch_12 = if need_xcf_products {
-                    vec![Complex::new(0.0, 0.0); half]
-                } else {
-                    Vec::new()
-                };
-                for st in &raw_workers[..used] {
-                    for (a, b) in batch_12.iter_mut().zip(&st.acc_12) {
-                        *a += b;
-                    }
-                }
-                if let Some(w) = wr.as_mut() {
-                    let _io_affinity = affinity::IoAffinityGuard::enter(reader_core)?;
-                    w.write_all(&raw_encoded)?;
-                }
-                (batch_ph, batch_11, batch_12, batch_22, None)
-            } else {
-                let real_fft = real_fft.as_ref().expect("real FFT for reference station");
+            let (batch_ph, batch_11, batch_12, batch_22, batch_fold) = {
                 let active = cpu_balance
                     .as_ref()
-                    .map_or(corr_workers.len(), |b| b.active())
-                    .min(corr_workers.len())
+                    .map_or(workers.len(), |b| b.active())
+                    .min(workers.len())
                     .min(nf);
                 let frames_per_job = nf.div_ceil(active);
                 let chunk_abs_start1 = sector_sample_start1;
@@ -8898,10 +8784,27 @@ fn run_once(
                     .get(si)
                     .copied()
                     .unwrap_or(Complex::new(1.0, 0.0));
-                let out = corr_workers[..active]
+                // Each worker owns a contiguous set of FFT frames and, for synthesis,
+                // the corresponding bytes in the packed stream. Both products use the same FFTs.
+                let output_chunks = if write_raw {
+                    raw_encoded.resize(nf * bpf_o, 0);
+                    rayon::iter::Either::Left(
+                        raw_encoded.par_chunks_mut(frames_per_job * bpf_o).map(Some),
+                    )
+                } else {
+                    rayon::iter::Either::Right((0..active).into_par_iter().map(|_| None))
+                };
+                let (weight1, weight2) = match out_grid {
+                    OutputGrid::Ant1 => {
+                        (Complex::new(w1 as f32, 0.0), grid_phase.conj() * w2 as f32)
+                    }
+                    OutputGrid::Ant2 => (grid_phase * w1 as f32, Complex::new(w2 as f32, 0.0)),
+                };
+                let out = workers[..active]
                     .par_iter_mut()
+                    .zip(output_chunks)
                     .enumerate()
-                    .map(|(worker, st)| {
+                    .map(|(worker, (st, mut packed))| {
                         let start = worker * frames_per_job;
                         st.acc_ph.fill(0.0);
                         st.acc_11.fill(0.0);
@@ -8917,10 +8820,15 @@ fn run_once(
                         let end = (start + frames_per_job).min(nf);
                         // A worker processes contiguous frames. Reuse the
                         // continuous model evaluated at the previous FFT edge.
-                        let (_, mut edge_delay, mut edge_ionosphere) =
-                            baseline_delay_at_frame_time((emitted + start) as f64, &delay_cfg);
+                        let (_, mut edge_delay, mut edge_ionosphere) = baseline_delay_at_frame_time(
+                            integration.frame_start(block.frame + start, fft_len),
+                            &delay_cfg,
+                        );
                         for i in start..end {
                             let d = frame_delays[i];
+                            let frame = block.frame + i;
+                            let valid = integration.frame_samples(frame, fft_len);
+                            let [valid1, valid2] = band_plan.ratios.map(|ratio| valid * ratio);
                             let timing_frame_sampled = i % timing_sample_stride == 0;
                             let timing_decode_start = timing_frame_sampled.then(Instant::now);
                             decode_shifted_frame_from_chunk(
@@ -8933,7 +8841,7 @@ fn run_once(
                                 &dp1,
                                 lsb1,
                                 d.int1 - block.offsets[0],
-                                &mut st.f1,
+                                &mut st.f1[..valid1],
                                 &mut st.dw1,
                             )
                             .map_err(|e| {
@@ -8949,7 +8857,7 @@ fn run_once(
                                 &dp2,
                                 lsb2,
                                 d.int2 - block.offsets[1],
-                                &mut st.f2,
+                                &mut st.f2[..valid2],
                                 &mut st.dw2,
                             )
                             .map_err(|e| {
@@ -8959,8 +8867,12 @@ fn run_once(
                                 st.timing_decode_s += t.elapsed().as_secs_f64();
                             }
                             let timing_fft_start = timing_frame_sampled.then(Instant::now);
-                            let (_, next_delay, next_ionosphere) =
-                                baseline_delay_at_frame_time((emitted + i + 1) as f64, &delay_cfg);
+                            let frame_end =
+                                integration.frame_start_sample(frame, fft_len) + valid as u64;
+                            let (_, next_delay, next_ionosphere) = baseline_delay_at_frame_time(
+                                frame_end as f64 / fft_len as f64,
+                                &delay_cfg,
+                            );
                             let fringe_cycles = fringe_rate_scale_hz * (next_delay - edge_delay)
                                 - fringe_ionosphere_cycles * (next_ionosphere - edge_ionosphere);
                             edge_delay = next_delay;
@@ -8970,28 +8882,45 @@ fn run_once(
                             } else {
                                 (&st.f1, &mut st.f2, d.fr_lo1)
                             };
-                            real_fft
-                                .forward_r2c_process_with_scratch(
-                                    real_input,
-                                    &mut st.real_spectrum,
-                                    &mut st.fft_scratch,
+                            let frame_midpoint_s =
+                                integration.frame_midpoint(frame, fft_len) * frame_sec;
+                            let midpoint_s = reference_start_s + frame_midpoint_s;
+                            let native_samples = [valid1, valid2];
+                            let lo_phase =
+                                sub_bin_hz.map(|hz| carrier_phase_from_delay(-hz, midpoint_s));
+                            let reference_spectrum = if let Some(mixer) = &mut st.reference_mixer {
+                                mixer.forward(
+                                    &real_input[..native_samples[reference]],
+                                    lo_phase[reference],
+                                    sub_bin_hz[reference] / band_plan.sampling_hz[reference],
                                 )
-                                .map_err(|e| {
-                                    format!(
-                                        "{} FFT failed at frame {}: {e}",
-                                        station_names[reference],
-                                        emitted + i
+                            } else {
+                                real_input[native_samples[reference]..].fill(0.0);
+                                real_fft
+                                    .forward_r2c_process_with_scratch(
+                                        real_input,
+                                        &mut st.real_spectrum,
+                                        &mut st.fft_scratch,
                                     )
-                                })?;
+                                    .map_err(|e| {
+                                        format!(
+                                            "{} FFT failed at frame {}: {e}",
+                                            station_names[reference],
+                                            emitted + i
+                                        )
+                                    })?;
+                                st.real_spectrum.as_slice()
+                            };
                             let rotated = st.fringe_fft.forward(
-                                voltage,
-                                carrier,
-                                fringe_cycles * signed_inverse_fft_len,
+                                &voltage[..native_samples[tracked]],
+                                carrier * lo_phase[tracked],
+                                fringe_cycles * (fringe_sign / native_samples[tracked] as f64)
+                                    + sub_bin_hz[tracked] / band_plan.sampling_hz[tracked],
                             );
                             let (s1, s2) = if residual_on_ant2 {
-                                (st.real_spectrum.as_slice(), rotated)
+                                (reference_spectrum, rotated)
                             } else {
-                                (rotated, st.real_spectrum.as_slice())
+                                (rotated, reference_spectrum)
                             };
                             if let Some(t) = timing_fft_start {
                                 st.timing_fft_s += t.elapsed().as_secs_f64();
@@ -9017,11 +8946,89 @@ fn run_once(
                                     rotation_bins2,
                                 );
                             }
+                            if let (Some(beam), Some(bytes), Some(quantizer)) =
+                                (&mut st.beam, packed.as_deref_mut(), &quantize_plan)
+                            {
+                                let (mut phase, step) = xcf_frame_phase(d);
+                                // The XCF phase multiplies X1 * conj(X2). Apply it
+                                // to X1, or its conjugate to X2, on the tracked side.
+                                if let Some(((src1, src2), native)) =
+                                    direct_beam.filter(|_| d.ionosphere_s_hz2 == 0.0)
+                                {
+                                    beam.spectrum[..native].fill(Complex::default());
+                                    beam.spectrum[native + overlap_len..].fill(Complex::default());
+                                    let band = &mut beam.spectrum[native..native + overlap_len];
+                                    let a = &s1[src1..src1 + overlap_len];
+                                    let b = &s2[src2..src2 + overlap_len];
+                                    if residual_on_ant2 {
+                                        sum_direct_voltages(
+                                            band,
+                                            a,
+                                            b,
+                                            weight1,
+                                            weight2,
+                                            phase.conj(),
+                                            step.conj(),
+                                        );
+                                    } else {
+                                        sum_direct_voltages(
+                                            band, b, a, weight2, weight1, phase, step,
+                                        );
+                                    }
+                                    if need_phased_products {
+                                        for (power, z) in
+                                            st.acc_ph[output_start..].iter_mut().zip(band)
+                                        {
+                                            *power += z.norm_sqr() as f64;
+                                        }
+                                    }
+                                } else {
+                                    beam.spectrum.fill(Complex::default());
+                                    for k in 0..overlap_len {
+                                        let bin = output_start + k;
+                                        let z1 = mapped_fft_bin(s1, &grid_map1, ba.a1s + k);
+                                        let z2 = mapped_fft_bin(s2, &grid_map2, ba.a2s + k);
+                                        let correction =
+                                            phase_to_f32(phase * ionosphere_bin_phase(d, bin));
+                                        let sum = if residual_on_ant2 {
+                                            z1 * weight1 + z2 * (weight2 * correction.conj())
+                                        } else {
+                                            z1 * (weight1 * correction) + z2 * weight2
+                                        };
+                                        if need_phased_products {
+                                            st.acc_ph[bin] += sum.norm_sqr() as f64;
+                                        }
+                                        // Diagnostics stay on the XML grid. The real output
+                                        // can encode only the native station's measured bins.
+                                        let native = bin as isize - native_rotation_bins;
+                                        if (0..half as isize).contains(&native) {
+                                            beam.spectrum[native as usize] = sum;
+                                        }
+                                        phase *= step;
+                                    }
+                                }
+                                let start_byte = (i - start) * bpf_o;
+                                beam.pack(
+                                    &helper,
+                                    &mut st.fft_scratch,
+                                    &native_mixer,
+                                    lo_phase[format_station],
+                                    output_lsb_restore,
+                                    quantizer,
+                                    &mut bytes[start_byte..start_byte + bpf_o],
+                                )?;
+                                if !need_xcf_products {
+                                    if let Some(t) = timing_accum_start {
+                                        st.timing_accum_s += t.elapsed().as_secs_f64();
+                                        st.timing_samples += 1;
+                                    }
+                                    continue;
+                                }
+                            }
                             if let (Some(rt), Some(fold)) =
                                 (pulsar_runtime.as_ref(), st.fold.as_mut())
                             {
-                                let arrival_s =
-                                    total_skip_sec + (emitted as f64 + i as f64 + 0.5) * frame_sec;
+                                let arrival_s = total_skip_sec + frame_midpoint_s;
                                 let common_bin = rt.common_phase_bin(arrival_s);
                                 let (mut phase, step) = xcf_frame_phase(d);
                                 for k in 0..overlap_len {
@@ -9039,6 +9046,7 @@ fn run_once(
                                         z1.norm_sqr() as f64,
                                         Complex::new(v.re as f64, v.im as f64),
                                         z2.norm_sqr() as f64,
+                                        valid as u64,
                                     );
                                     phase *= step;
                                 }
@@ -9205,13 +9213,9 @@ fn run_once(
                 }
             }
             let timing_output_start = Instant::now();
-            let sec_failed = sector_failures.load(Ordering::Relaxed);
-            if sec_failed > 0 {
-                println!(
-                    "[warn] Sector {} skipped {} frame(s) due to decode/FFT/quantize errors",
-                    si + 1,
-                    sec_failed
-                );
+            if let Some(writer) = wr.as_mut() {
+                let _io_affinity = affinity::IoAffinityGuard::enter(reader_core)?;
+                writer.write_all(&raw_encoded)?;
             }
             reader_pipeline.recycle(block);
             if let Some(acc) = integrated.as_mut() {
@@ -9241,18 +9245,18 @@ fn run_once(
             // Migrate only when an integration is written, not for every input chunk.
             let _io_affinity = affinity::IoAffinityGuard::enter(reader_core)?;
             let (batch_ph, batch_11, batch_12, batch_22, batch_fold) = integrated.take().unwrap();
-            let nf = sec_counts[si];
-            let sector_start_offset_s = (emitted - nf) as f64 * frame_sec;
+            let sector_start_offset_s = integration.start_sample as f64 / fs;
             let cor_start_s = sector_epoch_fraction + total_skip_sec + sector_start_offset_s;
-            let sector_integ_s = nf as f64 * frame_sec;
+            let sector_integ_s = integration.samples as f64 / fs;
+            let observed_s = (integration.start_sample + integration.samples) as f64 / fs;
             if is_phased_mode {
                 print!(
                     "\r[info] Synthesised observation time {:.3}/{:.3} s, sectors {}/{} ({:.2}%)",
-                    emitted as f64 * frame_sec,
-                    data_duration_s,
+                    observed_s,
+                    processed_sec,
                     si + 1,
                     sec_counts.len(),
-                    (emitted as f64 / total_f as f64) * 100.0
+                    (observed_s / processed_sec) * 100.0
                 );
             } else if concise_console {
                 runtime_log::progress(
@@ -9261,9 +9265,9 @@ fn run_once(
                         source_name,
                         a1_name,
                         a2_name,
-                        emitted as f64 * frame_sec,
-                        data_duration_s,
-                        (emitted as f64 / total_f as f64) * 100.0,
+                        observed_s,
+                        processed_sec,
+                        (observed_s / processed_sec) * 100.0,
                         si + 1,
                         sec_counts.len()
                     ),
@@ -9272,11 +9276,11 @@ fn run_once(
             } else {
                 print!(
                     "\r[info] Processed observation time {:.3}/{:.3} s, sectors {}/{} ({:.2}%)",
-                    emitted as f64 * frame_sec,
-                    data_duration_s,
+                    observed_s,
+                    processed_sec,
                     si + 1,
                     sec_counts.len(),
-                    (emitted as f64 / total_f as f64) * 100.0
+                    (observed_s / processed_sec) * 100.0
                 );
             }
             std::io::stdout().flush()?;
@@ -9289,10 +9293,13 @@ fn run_once(
                 acc_11_total[k] += batch_11[k];
                 acc_22_total[k] += batch_22[k];
             }
-            let norm_base = nf as f64 * (fft_len as f64).powi(2);
-            let norm_base1 = nf as f64 * (fft_len1 as f64).powi(2);
-            let norm_base2 = nf as f64 * (fft_len2 as f64).powi(2);
-            let norm_cross = nf as f64 * fft_cross_norm;
+            // The noise power in a zero-padded partial FFT scales with the
+            // number of contributing samples, as does its exposure.
+            let frames_equivalent = integration.samples as f64 / fft_len as f64;
+            let norm_base = frames_equivalent * (fft_len as f64).powi(2);
+            let norm_base1 = frames_equivalent * (fft_len1 as f64).powi(2);
+            let norm_base2 = frames_equivalent * (fft_len2 as f64).powi(2);
+            let norm_cross = frames_equivalent * fft_cross_norm;
             let inv_11 = 1.0 / (COR_ONE_SIDED_POWER_FACTOR * level_power1 * norm_base1);
             let inv_22 = 1.0 / (COR_ONE_SIDED_POWER_FACTOR * level_power2 * norm_base2);
             let inv_12 = 1.0
@@ -9300,21 +9307,21 @@ fn run_once(
             let phased_power_ref = (w1 * w1 * level_power1 + w2 * w2 * level_power2).max(1e-12);
             let inv_ph = 1.0 / (COR_ONE_SIDED_POWER_FACTOR * phased_power_ref * norm_base);
             if let (Some(interval_s), Some(acc)) = (fringe_interval_s, ql_fringe_acc.as_mut()) {
-                if ql_fringe_frames == 0 {
+                if ql_fringe_samples == 0 {
                     ql_fringe_start_offset_s = sector_start_offset_s;
                 }
                 for k in 0..cor_bins_total {
                     acc[k] += batch_12[k];
                 }
-                ql_fringe_frames += nf;
-                let ql_integ_s = ql_fringe_frames as f64 * frame_sec;
+                ql_fringe_samples += integration.samples;
+                let ql_integ_s = ql_fringe_samples as f64 / fs;
                 let is_last_sector = si + 1 == sec_counts.len();
                 if ql_integ_s + 0.5 * frame_sec >= interval_s || is_last_sector {
                     let ql_norm = 1.0
                         / (COR_ONE_SIDED_POWER_FACTOR
                             * (level_power1 * level_power2).sqrt()
                             * fft_cross_norm
-                            * ql_fringe_frames.max(1) as f64);
+                            * (ql_fringe_samples as f64 / fft_len as f64));
                     let ql_spec: Vec<Complex<f64>> = acc
                         .iter()
                         .map(|v| Complex::new(v.re * ql_norm, v.im * ql_norm))
@@ -9331,30 +9338,30 @@ fn run_once(
                         df_hz,
                     )?;
                     acc.fill(Complex::new(0.0_f64, 0.0_f64));
-                    ql_fringe_frames = 0;
+                    ql_fringe_samples = 0;
                     ql_fringe_index += 1;
                 }
             }
             if let Some(fold) = batch_fold.as_ref() {
-                let norm_11_per_frame =
-                    1.0 / (COR_ONE_SIDED_POWER_FACTOR * level_power1 * (fft_len1 as f64).powi(2));
-                let norm_22_per_frame =
-                    1.0 / (COR_ONE_SIDED_POWER_FACTOR * level_power2 * (fft_len2 as f64).powi(2));
-                let norm_12_per_frame = 1.0
+                let norm_11_per_sample = fft_len as f64
+                    / (COR_ONE_SIDED_POWER_FACTOR * level_power1 * (fft_len1 as f64).powi(2));
+                let norm_22_per_sample = fft_len as f64
+                    / (COR_ONE_SIDED_POWER_FACTOR * level_power2 * (fft_len2 as f64).powi(2));
+                let norm_12_per_sample = fft_len as f64
                     / (COR_ONE_SIDED_POWER_FACTOR
                         * (level_power1 * level_power2).sqrt()
                         * fft_cross_norm);
-                let norm_ph_per_frame = 1.0
+                let norm_ph_per_sample = fft_len as f64
                     / (COR_ONE_SIDED_POWER_FACTOR * phased_power_ref * (fft_len as f64).powi(2));
                 for pbin in 0..pulsar_bin_count {
                     for ch in 0..inband {
                         let start = ch * inband_bins;
                         let end = start + inband_bins;
-                        let count_max = fold.count_max(pbin, start, end);
+                        let count_max = fold.max_samples(pbin, start, end);
                         if count_max == 0 {
                             continue;
                         }
-                        let effective_s = count_max as f64 * frame_sec;
+                        let effective_s = count_max as f64 / fs;
                         let idx = pbin * inband + ch;
                         if let Some(w) = cw_ph.get_mut(idx) {
                             let s_ph = fold.normalized_real(
@@ -9362,7 +9369,7 @@ fn run_once(
                                 pbin,
                                 start,
                                 end,
-                                norm_ph_per_frame,
+                                norm_ph_per_sample,
                             );
                             w.write_sector_at(
                                 sector_epoch_s,
@@ -9378,7 +9385,7 @@ fn run_once(
                                 pbin,
                                 start,
                                 end,
-                                norm_11_per_frame,
+                                norm_11_per_sample,
                             );
                             w.write_sector_at(
                                 sector_epoch_s,
@@ -9389,7 +9396,8 @@ fn run_once(
                             )?;
                         }
                         if let Some(w) = cw_12.get_mut(idx) {
-                            let s_12 = fold.normalized_complex(pbin, start, end, norm_12_per_frame);
+                            let s_12 =
+                                fold.normalized_complex(pbin, start, end, norm_12_per_sample);
                             w.write_sector_at(
                                 sector_epoch_s,
                                 cor_start_s,
@@ -9404,7 +9412,7 @@ fn run_once(
                                 pbin,
                                 start,
                                 end,
-                                norm_22_per_frame,
+                                norm_22_per_sample,
                             );
                             w.write_sector_at(
                                 sector_epoch_s,
@@ -9562,17 +9570,21 @@ fn run_once(
                 )
                 .into());
             }
-            std::fs::rename(&raw_partial_path, &o_path)?;
-
             let meta_path = o_path.with_extension("raw.meta");
-            let mut meta = BufWriter::new(File::create(&meta_path)?);
+            let meta_partial = o_path.with_extension("raw.meta.part");
+            let mut meta = BufWriter::new(File::create(&meta_partial)?);
             writeln!(meta, "format=yi-phasedarray-raw-v1")?;
+            writeln!(meta, "voltage_model={PHASED_VOLTAGE_MODEL}")?;
             writeln!(meta, "software_version={}", env!("CARGO_PKG_VERSION"))?;
             writeln!(meta, "virtual_station={}", phased_name)?;
             writeln!(meta, "raw_file={}", o_path.display())?;
             writeln!(meta, "epoch_utc={}", ep_i)?;
+            writeln!(meta, "first_sample={}", [origin1, origin2][reference])?;
             writeln!(meta, "output_tag={}", c_tag)?;
             writeln!(meta, "source={}", source_name)?;
+            if let Some(schedule) = &args.schedule {
+                writeln!(meta, "schedule={}", schedule.display())?;
+            }
             writeln!(meta, "reference_station={}", phased_reference_name)?;
             writeln!(meta, "native_format_station={}", output_format_name)?;
             writeln!(
@@ -9643,6 +9655,9 @@ fn run_once(
                 )?;
             }
             meta.flush()?;
+            drop(meta);
+            std::fs::rename(&raw_partial_path, &o_path)?;
+            std::fs::rename(&meta_partial, &meta_path)?;
             println!(
                 "[info] Completed phased raw: {} ({} bytes), metadata: {}",
                 o_path.display(),

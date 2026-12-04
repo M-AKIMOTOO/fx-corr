@@ -1,9 +1,46 @@
-//! Contiguous FFT-bin accumulation shared by the normal correlation path.
+//! Correlation and voltage synthesis on contiguous FFT bins.
 use num_complex::Complex;
 
 #[inline(always)]
 pub(crate) fn phase_to_f32(phase: Complex<f64>) -> Complex<f32> {
     Complex::new(phase.re as f32, phase.im as f32)
+}
+
+const LANES: usize = 8;
+
+fn phase_lanes(start: Complex<f64>, step: Complex<f64>) -> ([Complex<f64>; LANES], Complex<f64>) {
+    let mut phases = [start; LANES];
+    for lane in 1..LANES {
+        phases[lane] = phases[lane - 1] * step;
+    }
+    let step2 = step * step;
+    let step4 = step2 * step2;
+    (phases, step4 * step4)
+}
+
+/// Delay-correct the tracked spectrum and add its voltage to the reference.
+pub(crate) fn sum_direct_voltages(
+    output: &mut [Complex<f32>],
+    reference: &[Complex<f32>],
+    tracked: &[Complex<f32>],
+    reference_weight: Complex<f32>,
+    tracked_weight: Complex<f32>,
+    start: Complex<f64>,
+    step: Complex<f64>,
+) {
+    debug_assert_eq!(reference.len(), output.len());
+    debug_assert_eq!(tracked.len(), output.len());
+    let (mut phases, step8) = phase_lanes(start, step);
+    for ((out, reference), tracked) in output
+        .chunks_mut(LANES)
+        .zip(reference.chunks(LANES))
+        .zip(tracked.chunks(LANES))
+    {
+        for (((y, &r), &t), phase) in out.iter_mut().zip(reference).zip(tracked).zip(&mut phases) {
+            *y = r * reference_weight + t * (tracked_weight * phase_to_f32(*phase));
+            *phase *= step8;
+        }
+    }
 }
 
 /// Keep the oscillator in f64: an f32 unit step can accumulate appreciable
@@ -68,14 +105,7 @@ fn accumulate_direct<const ACF: bool>(
     debug_assert_eq!(spectrum1.len(), acc12.len());
     debug_assert!(!ACF || spectrum1.len() == acc22.len());
 
-    const LANES: usize = 8;
-    let mut phases = [phase_start; LANES];
-    for lane in 1..LANES {
-        phases[lane] = phases[lane - 1] * phase_step;
-    }
-    let step2 = phase_step * phase_step;
-    let step4 = step2 * step2;
-    let step8 = step4 * step4;
+    let (mut phases, step8) = phase_lanes(phase_start, phase_step);
     let full_len = spectrum1.len() / LANES * LANES;
     for base in (0..full_len).step_by(LANES) {
         let s1 = &spectrum1[base..base + LANES];

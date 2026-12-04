@@ -18,6 +18,75 @@ pub struct FftScratch {
     inverse_c2r: Vec<Complex<f32>>,
 }
 
+/// Reconstruct a real recording on the selected station's native LO grid.
+/// A fractional-bin LO offset requires retaining both quadratures until the
+/// final oscillator has been applied to the analytic voltage.
+pub struct BeamInverse {
+    pub spectrum: Vec<Complex<f32>>,
+    samples: Vec<f32>,
+    complex_scratch: Vec<Complex<f32>>,
+}
+
+impl BeamInverse {
+    pub fn new(fft: &FftHelper, fractional_lo: bool) -> Self {
+        Self {
+            spectrum: vec![
+                Complex::default();
+                if fractional_lo {
+                    fft.len
+                } else {
+                    fft.len / 2 + 1
+                }
+            ],
+            samples: vec![0.0; fft.len],
+            complex_scratch: vec![
+                Complex::default();
+                if fractional_lo {
+                    fft.inverse_c2c.get_inplace_scratch_len()
+                } else {
+                    0
+                }
+            ],
+        }
+    }
+
+    pub fn pack(
+        &mut self,
+        fft: &FftHelper,
+        scratch: &mut FftScratch,
+        native_mixer: &[Complex<f32>],
+        midpoint: Complex<f32>,
+        lsb: bool,
+        quantizer: &QuantizePlan,
+        bytes: &mut [u8],
+    ) -> Result<(), DynError> {
+        if native_mixer.is_empty() {
+            self.spectrum[0].im = 0.0;
+            if fft.len % 2 == 0 {
+                self.spectrum[fft.len / 2].im = 0.0;
+            }
+            fft.inverse_c2r_process_with_scratch(&mut self.spectrum, &mut self.samples, scratch)?;
+        } else {
+            fft.inverse_c2c
+                .process_with_scratch(&mut self.spectrum, &mut self.complex_scratch);
+            for ((sample, voltage), &osc) in self
+                .samples
+                .iter_mut()
+                .zip(&self.spectrum)
+                .zip(native_mixer)
+            {
+                *sample = (*voltage * (midpoint.conj() * osc)).re;
+            }
+        }
+        if lsb {
+            for sample in self.samples.iter_mut().skip(1).step_by(2) {
+                *sample = -*sample;
+            }
+        }
+        quantizer.quantise_into(&self.samples, bytes)
+    }
+}
+
 /// Multiplication by a complex fringe rotates real voltages off the real
 /// axis. A complex forward FFT preserves both quadratures of that voltage.
 pub struct FringeFft {
@@ -41,9 +110,10 @@ impl FringeFft {
         midpoint: Complex<f32>,
         cycles_per_sample: f64,
     ) -> &[Complex<f32>] {
-        debug_assert_eq!(samples.len(), self.voltage.len());
+        let (voltage, padding) = self.voltage.split_at_mut(samples.len());
+        padding.fill(Complex::default());
         if cycles_per_sample == 0.0 {
-            for (z, &sample) in self.voltage.iter_mut().zip(samples) {
+            for (z, &sample) in voltage.iter_mut().zip(samples) {
                 *z = midpoint * sample;
             }
         } else {
@@ -57,7 +127,7 @@ impl FringeFft {
                 midpoint * Complex::from_polar(1.0, (lane as f64 - center) * angle)
             });
             let step = Complex::from_polar(1.0, LANES as f64 * angle);
-            let mut output = self.voltage.chunks_exact_mut(LANES);
+            let mut output = voltage.chunks_exact_mut(LANES);
             let mut input = samples.chunks_exact(LANES);
             for (output, input) in output.by_ref().zip(input.by_ref()) {
                 for ((z, &sample), phase) in output.iter_mut().zip(input).zip(&mut phases) {

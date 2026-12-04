@@ -7,6 +7,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use num_complex::Complex;
+
 fn temp_root() -> PathBuf {
     std::env::temp_dir().join(format!(
         "fx-corr-unequal-{}-{}",
@@ -311,6 +313,143 @@ fn native_1024_and_32_msps_correlate_only_the_contained_16_mhz() {
                 }
             }
         }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unequal_rates_keep_five_exact_second_sectors_with_partial_ffts() {
+    let root = temp_root();
+    let out = root.join("cor");
+    fs::create_dir_all(&root).unwrap();
+    let schedule = root.join("scan.xml");
+    fs::write(
+        &schedule,
+        r#"<schedule>
+<terminal name="wide"><speed>4000</speed><bit>8</bit></terminal>
+<terminal name="narrow"><speed>1000</speed><bit>8</bit></terminal>
+<station key="A"><name>WIDE</name><pos-x>-3502544.587</pos-x><pos-y>3950966.235</pos-y><pos-z>3566381.192</pos-z><terminal>wide</terminal></station>
+<station key="B"><name>NARROW</name><pos-x>-3502544.587</pos-x><pos-y>3950966.235</pos-y><pos-z>3566381.192</pos-z><terminal>narrow</terminal></station>
+<source name="SYNTH"><ra>00h00m00</ra><dec>+00d00m00</dec></source>
+<stream><label>yi-corr</label><frequency>100000000</frequency><fft>128</fft><output>1</output>
+<special key="B"><rotation>23.4375</rotation></special>
+</stream>
+<process><epoch>2000/001 00:00:00</epoch><length>5</length><object>SYNTH</object><stations>AB</stations></process>
+</schedule>"#,
+    )
+    .unwrap();
+    let rates = [4000, 1000];
+    let fft = [512, 128];
+    let tone_bins = [26, 23];
+    let df = 1000.0 / 128.0;
+    let mut levels = String::new();
+    for code in 0..256 {
+        if code > 0 {
+            levels.push(',');
+        }
+        levels.push_str(&(code as f64 - 127.5).to_string());
+    }
+    let shuffle = (0..32)
+        .rev()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let raw = [0, 1].map(|ant| {
+        // A different voltage in each second, with especially strong data
+        // after the requested window to catch leakage from adjacent seconds.
+        (0..6 * rates[ant])
+            .map(|s| {
+                let t = s as f64 / rates[ant] as f64;
+                let amplitude = 13.0 + 18.0 * (s / rates[ant]) as f64;
+                (127.5 + amplitude * (TAU * tone_bins[ant] as f64 * df * t + 0.17).cos()).round()
+                    as u8
+            })
+            .collect::<Vec<_>>()
+    });
+    for (name, samples) in ["WIDE", "NARROW"].into_iter().zip(&raw) {
+        fs::write(root.join(format!("{name}_2000001000000.raw")), samples).unwrap();
+    }
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yi-corr"));
+    for (key, _) in std::env::vars_os().filter(|(k, _)| k.to_string_lossy().starts_with("YI_")) {
+        cmd.env_remove(key);
+    }
+    let result = cmd
+        .args(["--sc"])
+        .arg(&schedule)
+        .args(["--raw"])
+        .arg(&root)
+        .args(["--cor"])
+        .arg(&out)
+        .arg(format!("--level={levels}"))
+        .args([
+            "--shuffle",
+            &shuffle,
+            "--cpu",
+            "1",
+            "--no-affinity",
+            "--chunk-frames",
+            "3",
+            "--read-batch-mib",
+            "1",
+            "--usb",
+            "--troposphere",
+            "off",
+        ])
+        .env("YI_EOP_MODE", "none")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let bytes = fs::read(out.join("WIDE_NARROW_2000001000000_yi-corr.cor")).unwrap();
+    let int = |off| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    let float = |off| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    let sector_bytes = 128 + 8 * (fft[1] / 2);
+    assert_eq!(int(24), fft[1] as u32);
+    assert_eq!(int(28), 5);
+    assert_eq!(bytes.len(), 256 + 5 * sector_bytes);
+    let epoch = int(256);
+    for sec in 0..5 {
+        let base = 256 + sec * sector_bytes;
+        assert_eq!(
+            [int(base), int(base + 4), int(base + 8), int(base + 12)],
+            [epoch + sec as u32, 0, epoch + sec as u32 + 1, 0]
+        );
+        assert_eq!(float(base + 112), 1.0);
+        let bin = base + 128 + 8 * tone_bins[1];
+        let got = Complex::new(float(bin) as f64, float(bin + 4) as f64);
+        let mut expected = Complex::default();
+        // Evaluate the DFT on each sector independently, including only the
+        // real samples of the final FFT. The wider station shares the same RF bin.
+        for first_sample in (0..rates[1]).step_by(fft[1]) {
+            let spectra = [0, 1].map(|ant| {
+                let ratio = rates[ant] / rates[1];
+                let first = sec * rates[ant] + first_sample * ratio;
+                let end = (first + fft[ant]).min((sec + 1) * rates[ant]);
+                raw[ant][first..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &byte)| {
+                        Complex::from_polar(
+                            1.0,
+                            -TAU * (tone_bins[ant] * i) as f64 / fft[ant] as f64,
+                        ) * (byte as f64 - 127.5)
+                    })
+                    .sum::<Complex<f64>>()
+            });
+            let start_s = sec as f64 + first_sample as f64 / rates[1] as f64;
+            expected +=
+                spectra[0] * spectra[1].conj() * Complex::from_polar(1.0, -TAU * 23.4375 * start_s);
+        }
+        let level_power = (256.0_f64.powi(2) - 1.0) / 12.0;
+        expected /= 0.5 * level_power * rates[0] as f64 * fft[1] as f64;
+        assert!(
+            (got - expected).norm() < 3e-6,
+            "sector {sec}: {got} != {expected}"
+        );
     }
     fs::remove_dir_all(root).unwrap();
 }

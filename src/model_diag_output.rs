@@ -521,6 +521,7 @@ fn polynomial_fit(
 pub(crate) fn generate_model_diagnostics(
     input: &DiagnosticInput,
     path: &Path,
+    frame_midpoint_s: impl Fn(usize) -> f64,
 ) -> Result<DiagnosticReport, DynError> {
     validate_input(input)?;
     let sample_times = sampling_times(input.duration_s)?;
@@ -841,7 +842,7 @@ pub(crate) fn generate_model_diagnostics(
         })
         .collect::<Result<Vec<_>, DynError>>()?;
     for (position, frame_idx) in indices.iter().copied().enumerate() {
-        let scan_elapsed_s = (frame_idx as f64 + 0.5) * input.frame_dt_s;
+        let scan_elapsed_s = frame_midpoint_s(frame_idx);
         let row_label = format!("checkpoint:{position}@{scan_elapsed_s:.9}s");
         let data_elapsed_process_s = input.total_skip_s + scan_elapsed_s;
         let data_mjd_utc = input.geometry.reference_mjd_utc + data_elapsed_process_s / 86400.0;

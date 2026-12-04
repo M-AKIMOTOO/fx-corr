@@ -37,11 +37,11 @@ fn advise_window(file: &std::fs::File, range: (u64, u64)) {
 }
 
 pub(crate) struct Sector {
-    pub frames: usize,
+    pub integration: crate::integration::Integration,
     pub starts: [u64; 2],
     pub samples: [u64; 2],
     // First FFT origin relative to the permitted read range.
-    pub origins: [u64; 2],
+    pub origins: [i128; 2],
     pub d_seek: f64,
 }
 
@@ -72,12 +72,13 @@ impl Block {
     }
 }
 
-// Use the exact per-frame integer shifts, not an assumed maximum delay drift.
-// Clipping to the original sector preserves its existing boundary padding.
+// Use the exact integer shifts and the last frame's valid length. Clip to
+// the file so station-delay corrections can read across sector boundaries.
 fn read_window(
     delays: &[FrameDelayEntry],
     base: i128,
     fft: usize,
+    last_samples: usize,
     samples: u64,
     word: u64,
     antenna: usize,
@@ -87,7 +88,12 @@ fn read_window(
     for (i, d) in delays.iter().enumerate() {
         let shift = if antenna == 0 { d.int1 } else { d.int2 };
         let begin = base + i as i128 * fft as i128 - shift as i128;
-        let end = begin + fft as i128;
+        let len = if i + 1 == delays.len() {
+            last_samples
+        } else {
+            fft
+        };
+        let end = begin + len as i128;
         if end > 0 && begin < samples as i128 {
             lo = lo.min(begin.max(0));
             hi = hi.max(end.min(samples as i128));
@@ -260,27 +266,35 @@ impl Pipeline {
                     }
                     let mut batch1 = ReadBatch::new(read_batch_bytes);
                     let mut batch2 = ReadBatch::new(read_batch_bytes);
-                    let mut emitted = 0;
+                    let output_fft = fft[0].min(fft[1]);
                     for (si, sector) in sectors.iter().enumerate() {
-                        for frame in (0..sector.frames).step_by(chunk_frames) {
+                        let frames = sector.integration.frame_count(output_fft);
+                        for frame in (0..frames).step_by(chunk_frames) {
                             let Ok(mut block) = free.recv() else {
                                 return Ok(());
                             };
-                            let nf = chunk_frames.min(sector.frames - frame);
+                            let nf = chunk_frames.min(frames - frame);
+                            let last_samples =
+                                sector.integration.frame_samples(frame + nf - 1, output_fft);
                             block.sector = si;
                             block.frame = frame;
                             let t = Instant::now();
                             block.delays.clear();
                             block.delays.extend((0..nf).map(|i| {
-                                compute_frame_delay_entry(emitted + frame + i, &cfg, sector.d_seek)
+                                compute_frame_delay_entry(
+                                    sector.integration.frame_midpoint(frame + i, output_fft),
+                                    &cfg,
+                                    sector.d_seek,
+                                )
                             }));
                             block.delay_s = t.elapsed().as_secs_f64();
                             let mut counts = [0; 2];
                             for ant in 0..2 {
                                 let (start, count, offset) = read_window(
                                     &block.delays,
-                                    sector.origins[ant] as i128 + frame as i128 * fft[ant] as i128,
+                                    sector.origins[ant] + frame as i128 * fft[ant] as i128,
                                     fft[ant],
+                                    last_samples * (fft[ant] / output_fft),
                                     sector.samples[ant],
                                     32 / bits[ant] as u64,
                                     ant,
@@ -343,7 +357,6 @@ impl Pipeline {
                             }
                             produced.fetch_add(1, Ordering::Relaxed);
                         }
-                        emitted += sector.frames;
                     }
                     Ok(())
                 })
@@ -502,7 +515,11 @@ mod tests {
                         [2, 2],
                         [32, 32],
                         vec![Sector {
-                            frames: 100,
+                            integration: crate::integration::Integration {
+                                start_sample: 0,
+                                samples: 3200,
+                                first_frame: 0,
+                            },
                             starts: [0; 2],
                             origins: [0; 2],
                             samples: [3216; 2],
@@ -601,6 +618,7 @@ mod tests {
                                     &delays,
                                     (frame * fft) as i128,
                                     fft,
+                                    fft,
                                     samples as u64,
                                     word,
                                     0,
@@ -669,7 +687,11 @@ mod tests {
                         [2, 2],
                         [32, 32],
                         vec![Sector {
-                            frames: 100,
+                            integration: crate::integration::Integration {
+                                start_sample: 0,
+                                samples: 3200,
+                                first_frame: 0,
+                            },
                             starts: [0; 2],
                             origins: [0; 2],
                             samples: [3216; 2],
@@ -707,7 +729,11 @@ mod tests {
                 [2, 2],
                 [32, 32],
                 vec![Sector {
-                    frames: 1,
+                    integration: crate::integration::Integration {
+                        start_sample: 0,
+                        samples: 32,
+                        first_frame: 0,
+                    },
                     starts: [0; 2],
                     origins: [0; 2],
                     samples: [48; 2],

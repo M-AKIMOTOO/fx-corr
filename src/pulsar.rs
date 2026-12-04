@@ -34,7 +34,7 @@ pub struct FoldAccum {
     p11: Vec<Vec<f64>>,
     p12: Vec<Vec<Complex<f64>>>,
     p22: Vec<Vec<f64>>,
-    counts: Vec<Vec<u32>>,
+    samples: Vec<Vec<u64>>,
 }
 
 fn is_tag(node: Node<'_, '_>, tag: &str) -> bool {
@@ -204,7 +204,7 @@ impl FoldAccum {
             p11: real_grid(),
             p12: complex_grid(),
             p22: real_grid(),
-            counts: vec![vec![0_u32; nfreq]; bins],
+            samples: vec![vec![0; nfreq]; bins],
         }
     }
 
@@ -216,6 +216,7 @@ impl FoldAccum {
         p11: f64,
         p12: Complex<f64>,
         p22: f64,
+        samples: u64,
     ) {
         if freq_bin >= self.nfreq {
             return;
@@ -228,7 +229,7 @@ impl FoldAccum {
         self.p11[bin][freq_bin] += p11;
         self.p12[bin][freq_bin] += p12;
         self.p22[bin][freq_bin] += p22;
-        self.counts[bin][freq_bin] = self.counts[bin][freq_bin].saturating_add(1);
+        self.samples[bin][freq_bin] += samples;
     }
 
     pub fn merge(&mut self, other: FoldAccum) {
@@ -240,13 +241,13 @@ impl FoldAccum {
                 self.p11[b][k] += other.p11[b][k];
                 self.p12[b][k] += other.p12[b][k];
                 self.p22[b][k] += other.p22[b][k];
-                self.counts[b][k] = self.counts[b][k].saturating_add(other.counts[b][k]);
+                self.samples[b][k] += other.samples[b][k];
             }
         }
     }
 
-    pub fn count_max(&self, bin: usize, start: usize, end: usize) -> u32 {
-        self.counts[bin][start..end]
+    pub fn max_samples(&self, bin: usize, start: usize, end: usize) -> u64 {
+        self.samples[bin][start..end]
             .iter()
             .copied()
             .max()
@@ -259,7 +260,7 @@ impl FoldAccum {
         bin: usize,
         start: usize,
         end: usize,
-        norm_per_frame: f64,
+        norm_per_sample: f64,
     ) -> Vec<Complex<f32>> {
         let src = match product {
             FoldProduct::Phased => &self.phased[bin],
@@ -268,9 +269,9 @@ impl FoldAccum {
         };
         (start..end)
             .map(|k| {
-                let c = self.counts[bin][k] as f64;
+                let c = self.samples[bin][k] as f64;
                 let v = if c > 0.0 {
-                    src[k] * norm_per_frame / c
+                    src[k] * norm_per_sample / c
                 } else {
                     0.0
                 };
@@ -284,13 +285,13 @@ impl FoldAccum {
         bin: usize,
         start: usize,
         end: usize,
-        norm_per_frame: f64,
+        norm_per_sample: f64,
     ) -> Vec<Complex<f32>> {
         (start..end)
             .map(|k| {
-                let c = self.counts[bin][k] as f64;
+                let c = self.samples[bin][k] as f64;
                 if c > 0.0 {
-                    let v = self.p12[bin][k] * (norm_per_frame / c);
+                    let v = self.p12[bin][k] * (norm_per_sample / c);
                     Complex::new(v.re as f32, v.im as f32)
                 } else {
                     Complex::new(0.0, 0.0)
