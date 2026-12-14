@@ -309,6 +309,11 @@ For `yi-phasedarray` process 2+ logs:
 The console shows the source, baseline, epoch, skip/duration, FFT, sampling,
 input bits/sidebands, observing frequency/bandwidth, integration, delay/rate
 settings, model, CPU allocation, output location, progress and completion.
+Each `[done]` line includes scan wall time (`elapsed`), processing time
+(`compute`) and the time computation waited for input (`recv-wait`).
+Initialization, prefill and output also contribute to elapsed time.
+If the scan window contains no complete FFT frame, `[skip]` reports the
+input sizes and available duration.
 Integration is shown as the actual seconds per sector together with the
 requested rate in Hz. Redirected output uses complete lines; progress is
 throttled to once per 10 seconds plus the final update.
@@ -316,9 +321,8 @@ throttled to once per 10 seconds plus the final update.
 Detailed `[info]` records, XML/antenna parameter tables, model diagnostics,
 timing, warnings and errors are saved automatically in the `.info` file under
 `--cor`. One invocation creates one file covering every scan and multiband
-pass; filenames include nanoseconds and PID to avoid overwriting concurrent
-runs. The ZIP central directory is finalized on normal completion and handled
-errors. After completion, read it without changing the `.info` extension:
+pass. Filenames include nanoseconds and PID to avoid overwriting concurrent
+runs. You can open the ZIP as soon as its path appears:
 
 ```bash
 zipcat cor/yi-corr_<START_TAG>_<NANOSECONDS>_<PID>.info | less
@@ -331,8 +335,12 @@ The archive uses ordinary ZIP32 with one non-encrypted Deflate member, so
 `zipcat` does not need a member argument. In zedit's Open dialog, select
 "All files" to see `.info`; passing the path on the command line also works.
 The current zipcat Bash completion lists `.zip` only, so enter `.info` paths
-explicitly. While a correlation is still running, use its concise console
-progress; the ZIP becomes readable when it is finalized.
+explicitly. During a run, reopen the file to see new records. The program
+atomically replaces the ZIP at the first intermediate progress update of
+each scan, on subsequent progress updates at least 10 seconds apart, at
+scan completion and on exit. After Ctrl+C, the last published ZIP remains
+readable. The most recent unsaved records may be missing. Only normal
+completion and handled failures add a final `# status=ok` or `# status=error`.
 
 Version `3.10.4` produced gzip `.info` files. They remain readable with
 `gzip -dc old.info`. To create a ZIP copy for zipcat/zedit while preserving
@@ -2845,6 +2853,7 @@ state.
 
 | Version | Summary |
 |---|---|
+| `4.2.1` | Keeps yi-corr run logs readable during processing and after interruption, adds per-scan compute/input-wait timings to the console, and reports scans without complete FFT frames. |
 | `4.2.0` | Adds dynamic worker distribution for correlation and phased-array synthesis, and extends `--cpu-auto` to phased-array runs. Reduces FFT working memory and input chunk size, speeds up retained-band FFTs, packed histograms, voltage summation and quantization, and reports reader/compute queue waits. |
 | `4.1.0` | Adds delay- and fringe-corrected phased-array voltage synthesis with metadata for downstream VLBI correlation. Preserves exact requested observation intervals for unequal-rate inputs by processing partial final FFT frames and normalizing by valid samples. |
 | `4.0.0` | Adds pre-FFT complex fringe rotation for accurate spectral-line correlations and short-window/integration controls for pulsar and FRB processing. Removes station-name-specific frequency-bin shifts and unused XCF implementation. Improves correlation hot-path memory reuse, read/decode reporting and sub-second timestamps. |

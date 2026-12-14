@@ -9935,16 +9935,21 @@ fn run_once_prepared(
                 None,
             )?;
         }
-    }
-    if concise_console {
-        statusln!(
-            "[done] source={} baseline={}-{} length={:.6}s elapsed={:.3}s",
-            source_name,
-            a1_name,
-            a2_name,
-            processed_sec,
-            run_started.elapsed().as_secs_f64()
-        );
+        if concise_console {
+            runtime_log::scan_done(format_args!(
+                "[done] source={} baseline={}-{} length={:.6}s elapsed={:.3}s compute={timing_compute_s:.3}s recv-wait={timing_recv_wait_s:.3}s",
+                source_name,
+                a1_name,
+                a2_name,
+                processed_sec,
+                run_started.elapsed().as_secs_f64()
+            ));
+        }
+    } else if concise_console {
+        runtime_log::scan_done(format_args!(
+            "[skip] source={source_name} baseline={a1_name}-{a2_name} tag={c_tag} no complete FFT frames (skip={total_skip_sec:.6}s, available={nominal_available_sec:.6}s, input bytes={}/{})",
+            f1_m.len(), f2_m.len()
+        ));
     }
     Ok(())
 }

@@ -639,6 +639,97 @@ fn read_corr_info(path: &Path) -> String {
 }
 
 #[test]
+#[cfg(unix)]
+fn corr_info_is_readable_during_processing_and_after_sigint() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let root = unique_temp_dir();
+    fs::create_dir_all(&root).unwrap();
+    let schedule = root.join("test.xml");
+    write_schedule(&schedule, "ANT1", "ANT2");
+    let xml = fs::read_to_string(&schedule)
+        .unwrap()
+        .replace("<length>1</length>", "<length>4096</length>");
+    fs::write(&schedule, xml).unwrap();
+    for station in ["ANT1", "ANT2"] {
+        fs::File::create(root.join(format!("{station}_2000001000000.raw")))
+            .unwrap()
+            .set_len(4096 * 2048)
+            .unwrap();
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_yi-corr"))
+        .current_dir(&root)
+        .args([
+            "--sc",
+            "test.xml",
+            "--raw",
+            ".",
+            "--cor",
+            ".",
+            "--cpu",
+            "1",
+            "--no-affinity",
+        ])
+        .env("YI_EOP_MODE", "none")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    for line in stdout.lines() {
+        if line.unwrap().starts_with("[progress]") {
+            let path = corr_info_paths(&root).pop().unwrap();
+            let live = read_corr_info(&path);
+            // SAFETY: the unreaped child still owns this PID.
+            assert_eq!(
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+                0
+            );
+            assert!(!child.wait().unwrap().success());
+            assert!(live.contains("[progress]"));
+            assert!(!live.contains("# status="));
+            assert!(read_corr_info(&path).starts_with(&live));
+            fs::remove_dir_all(root).unwrap();
+            return;
+        }
+    }
+    panic!("no progress before exit: {:?}", child.wait());
+}
+
+#[test]
+fn corr_reports_empty_raw_as_skipped() {
+    let root = unique_temp_dir();
+    fs::create_dir_all(&root).unwrap();
+    write_schedule(&root.join("test.xml"), "ANT1", "ANT2");
+    fs::write(root.join("ANT1_2000001000000.raw"), []).unwrap();
+    fs::write(root.join("ANT2_2000001000000.raw"), [0x39; 2048]).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_yi-corr"))
+        .current_dir(&root)
+        .args([
+            "--sc",
+            "test.xml",
+            "--raw",
+            ".",
+            "--cor",
+            ".",
+            "--cpu",
+            "1",
+            "--no-affinity",
+        ])
+        .env("YI_EOP_MODE", "none")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(result.status.success(), "{stdout} {:?}", result.stderr);
+    assert!(
+        stdout.contains("[skip]") && stdout.contains("input bytes=0/2048"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("[done]"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn corr_saves_compressed_details_and_shows_each_scan_concisely() {
     let root = unique_temp_dir();
     let raw_dir = root.join("raw");
@@ -687,6 +778,8 @@ fn corr_saves_compressed_details_and_shows_each_scan_concisely() {
         );
         assert_eq!(stdout.matches("[scan] source=").count(), 2, "{stdout}");
         assert_eq!(stdout.matches("[done] source=").count(), 2, "{stdout}");
+        assert_eq!(stdout.matches(" compute=").count(), 2, "{stdout}");
+        assert_eq!(stdout.matches(" recv-wait=").count(), 2, "{stdout}");
         for expected in [
             "source=TARGET baseline=ANT1-ANT2 epoch=2000/001 00:00:00",
             "source=CAL baseline=ANT1-ANT2 epoch=2000/001 00:00:10",

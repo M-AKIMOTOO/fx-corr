@@ -1,16 +1,84 @@
 //! Detailed correlation diagnostics go to a ZIP; explicit status stays visible.
 use std::fmt::Arguments;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, IsTerminal, Write};
+use std::io::{self, BufReader, BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+
+/// Keep a readable ZIP at the advertised path even if the process is killed.
+/// Stream the previous member from our open file, retaining only new text in RAM.
+struct InfoLog {
+    path: PathBuf,
+    published: Option<File>,
+    pending: Vec<u8>,
+    last_save: Instant,
+}
+
+impl InfoLog {
+    fn append(&mut self, text: &str, newline: bool) -> io::Result<()> {
+        // Also bound buffering for diagnostics generated between progress events.
+        const SAVE_BYTES: usize = 1024 * 1024;
+        if self.pending.len() >= SAVE_BYTES {
+            self.save()?;
+        }
+        write_text(&mut self.pending, text, newline)
+    }
+
+    fn save(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        // The first archive is complete before its path is announced. After
+        // that, readers opening the path must see either complete generation.
+        let temporary = self.path.with_extension("info.tmp");
+        let replacing = self.published.is_some();
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(if replacing { &temporary } else { &self.path })?;
+        let result = self.write_archive(&mut file).and_then(|()| {
+            if replacing {
+                fs::rename(&temporary, &self.path)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            drop(file);
+            let _ = fs::remove_file(if replacing { &temporary } else { &self.path });
+            return Err(error);
+        }
+        self.published = Some(file);
+        self.pending.clear();
+        self.pending.shrink_to(64 * 1024);
+        self.last_save = Instant::now();
+        Ok(())
+    }
+
+    fn write_archive(&mut self, file: &mut File) -> io::Result<()> {
+        let mut zip = ZipWriter::new(BufWriter::new(file));
+        zip.start_file(
+            "info.txt",
+            SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .compression_level(Some(1))
+                .large_file(false),
+        )?;
+        if let Some(previous) = &mut self.published {
+            let mut archive = ZipArchive::new(BufReader::new(previous))?;
+            io::copy(&mut archive.by_name("info.txt")?, &mut zip)?;
+        }
+        zip.write_all(&self.pending)?;
+        zip.finish()?.flush()
+    }
+}
 
 #[derive(Default)]
 struct RuntimeLog {
-    info: Option<ZipWriter<BufWriter<File>>>,
+    info: Option<InfoLog>,
     console: Option<BufWriter<File>>,
     write_error: Option<io::Error>,
     terminal: bool,
@@ -25,8 +93,15 @@ fn logger() -> &'static Mutex<RuntimeLog> {
 
 impl RuntimeLog {
     fn record(&mut self, text: &str, newline: bool) {
-        if let Some(writer) = self.info.as_mut() {
-            let result = write_text(writer, text, newline);
+        if let Some(info) = self.info.as_mut() {
+            let result = info.append(text, newline);
+            self.remember_error(result);
+        }
+    }
+
+    fn save_info(&mut self) {
+        if let Some(info) = &mut self.info {
+            let result = info.save();
             self.remember_error(result);
         }
     }
@@ -82,28 +157,29 @@ pub fn init(
     let tag = crate::unix_seconds_to_yyyydddhhmmss(now.as_secs() as i64)?;
     let suffix = format!("{}_{:09}_{}", tag, now.subsec_nanos(), std::process::id());
     let info_path = directory.join(format!("yi-corr_{suffix}.info"));
-    let mut info = ZipWriter::new(BufWriter::new(File::create_new(&info_path)?));
-    // A single ordinary ZIP32 Deflate member works with both zipcat and zedit.
-    info.start_file(
-        "info.txt",
-        SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .compression_level(Some(1))
-            .large_file(false),
-    )?;
+    let mut info = InfoLog {
+        path: info_path.clone(),
+        published: None,
+        pending: Vec::new(),
+        last_save: Instant::now(),
+    };
     writeln!(
-        info,
+        info.pending,
         "# yi-corr {} details; ZIP/Deflate; started {} UTC",
         env!("CARGO_PKG_VERSION"),
         tag
     )?;
     writeln!(
-        info,
+        info.pending,
         "# argv: {:?}",
         std::env::args_os().collect::<Vec<_>>()
     )?;
-    writeln!(info, "# cwd: {}", std::env::current_dir()?.display())?;
-    info.flush()?;
+    writeln!(
+        info.pending,
+        "# cwd: {}",
+        std::env::current_dir()?.display()
+    )?;
+    info.save()?;
     let stdout_path =
         save_stdout.then(|| PathBuf::from("stdout").join(format!("stdout_{suffix}.log")));
     let console = if let Some(path) = &stdout_path {
@@ -169,9 +245,18 @@ pub fn progress(args: Arguments<'_>, complete: bool) {
         {
             return;
         }
+        let first = log.last_progress.is_none();
         log.last_progress = (!complete).then(Instant::now);
         let text = args.to_string();
         log.record(&text, true);
+        // The scan completion checkpoint also contains the timing summary.
+        let due = log
+            .info
+            .as_ref()
+            .is_some_and(|info| info.last_save.elapsed() >= Duration::from_secs(10));
+        if !complete && (first || due) {
+            log.save_info();
+        }
         if log.terminal {
             let mut out = io::stdout().lock();
             let _ = write!(out, "\r{text}");
@@ -184,10 +269,15 @@ pub fn progress(args: Arguments<'_>, complete: bool) {
         } else {
             log.echo(&text, true);
         }
-        if let Some(info) = log.info.as_mut() {
-            let result = info.flush();
-            log.remember_error(result);
-        }
+    }
+}
+
+pub fn scan_done(args: Arguments<'_>) {
+    let text = args.to_string();
+    if let Ok(mut log) = logger().lock() {
+        log.record(&text, true);
+        log.save_info();
+        log.echo(&text, true);
     }
 }
 
@@ -208,13 +298,8 @@ pub fn finish(error: Option<&str>) -> io::Result<()> {
         },
         true,
     );
-    if let Some(writer) = log.info.take() {
-        let result = writer
-            .finish()
-            .map_err(io::Error::other)
-            .and_then(|mut file| file.flush());
-        log.remember_error(result);
-    }
+    log.save_info();
+    log.info = None;
     if let Some(mut writer) = log.console.take() {
         let result = writer.flush();
         log.remember_error(result);
