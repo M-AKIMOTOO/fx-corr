@@ -23,17 +23,14 @@ pub struct PulsarConfig {
 pub struct PulsarRuntime {
     cfg: PulsarConfig,
     phase_epoch_offset_s: f64,
+    frequency: [f64; 3],
     dispersion_delays_s: Vec<f64>,
 }
 
 pub struct FoldAccum {
-    bins: usize,
     nfreq: usize,
-    want_phased: bool,
-    phased: Vec<Vec<f64>>,
-    p11: Vec<Vec<f64>>,
-    p12: Vec<Vec<Complex<f64>>>,
-    p22: Vec<Vec<f64>>,
+    autos: Option<[Vec<Vec<f64>>; 2]>,
+    cross: Vec<Vec<Complex<f64>>>,
     samples: Vec<Vec<u64>>,
 }
 
@@ -153,9 +150,16 @@ impl PulsarRuntime {
                 })
                 .collect();
         }
+        let p = cfg.period_s;
+        let frequency = [
+            1.0 / p,
+            -cfg.pdot / (p * p),
+            2.0 * cfg.pdot * cfg.pdot / (p * p * p) - cfg.pddot / (p * p),
+        ];
         Ok(Self {
             cfg,
             phase_epoch_offset_s,
+            frequency,
             dispersion_delays_s,
         })
     }
@@ -181,10 +185,7 @@ impl PulsarRuntime {
                 .get(freq_bin)
                 .copied()
                 .unwrap_or(0.0);
-        let p = self.cfg.period_s;
-        let f0 = 1.0 / p;
-        let fdot = -self.cfg.pdot / (p * p);
-        let fddot = 2.0 * self.cfg.pdot * self.cfg.pdot / (p * p * p) - self.cfg.pddot / (p * p);
+        let [f0, fdot, fddot] = self.frequency;
         let phase_cycles = f0 * dt + 0.5 * fdot * dt * dt + (1.0 / 6.0) * fddot * dt * dt * dt;
         let frac = phase_cycles.rem_euclid(1.0);
         let bin = (frac * self.cfg.bins as f64).floor() as usize;
@@ -193,18 +194,24 @@ impl PulsarRuntime {
 }
 
 impl FoldAccum {
-    pub fn new(bins: usize, nfreq: usize, want_phased: bool) -> Self {
-        let real_grid = || vec![vec![0.0_f64; nfreq]; bins];
-        let complex_grid = || vec![vec![Complex::new(0.0_f64, 0.0_f64); nfreq]; bins];
+    pub fn new(bins: usize, nfreq: usize, want_acf: bool) -> Self {
         Self {
-            bins,
             nfreq,
-            want_phased,
-            phased: if want_phased { real_grid() } else { Vec::new() },
-            p11: real_grid(),
-            p12: complex_grid(),
-            p22: real_grid(),
+            autos: want_acf.then(|| std::array::from_fn(|_| vec![vec![0.0; nfreq]; bins])),
+            cross: vec![vec![Complex::default(); nfreq]; bins],
             samples: vec![vec![0; nfreq]; bins],
+        }
+    }
+
+    pub fn clear(&mut self) {
+        if let Some(autos) = self.autos.as_mut() {
+            for row in autos.iter_mut().flatten() {
+                row.fill(0.0);
+            }
+        }
+        for (row, samples) in self.cross.iter_mut().zip(&mut self.samples) {
+            row.fill(Complex::default());
+            samples.fill(0);
         }
     }
 
@@ -212,35 +219,32 @@ impl FoldAccum {
         &mut self,
         bin: usize,
         freq_bin: usize,
-        phased: Option<f64>,
-        p11: f64,
-        p12: Complex<f64>,
-        p22: f64,
+        voltages: [Complex<f32>; 2],
+        cross: Complex<f32>,
         samples: u64,
     ) {
         if freq_bin >= self.nfreq {
             return;
         }
-        if self.want_phased {
-            if let Some(v) = phased {
-                self.phased[bin][freq_bin] += v;
-            }
+        if let Some([a, b]) = self.autos.as_mut() {
+            a[bin][freq_bin] += voltages[0].norm_sqr() as f64;
+            b[bin][freq_bin] += voltages[1].norm_sqr() as f64;
         }
-        self.p11[bin][freq_bin] += p11;
-        self.p12[bin][freq_bin] += p12;
-        self.p22[bin][freq_bin] += p22;
+        self.cross[bin][freq_bin] += Complex::new(cross.re as f64, cross.im as f64);
         self.samples[bin][freq_bin] += samples;
     }
 
-    pub fn merge(&mut self, other: FoldAccum) {
-        for b in 0..self.bins {
-            for k in 0..self.nfreq {
-                if self.want_phased {
-                    self.phased[b][k] += other.phased[b][k];
+    pub fn merge(&mut self, other: &FoldAccum) {
+        if let (Some(autos), Some(values)) = (self.autos.as_mut(), other.autos.as_ref()) {
+            for (out, src) in autos.iter_mut().flatten().zip(values.iter().flatten()) {
+                for (sum, &value) in out.iter_mut().zip(src) {
+                    *sum += value;
                 }
-                self.p11[b][k] += other.p11[b][k];
-                self.p12[b][k] += other.p12[b][k];
-                self.p22[b][k] += other.p22[b][k];
+            }
+        }
+        for b in 0..self.cross.len() {
+            for k in 0..self.nfreq {
+                self.cross[b][k] += other.cross[b][k];
                 self.samples[b][k] += other.samples[b][k];
             }
         }
@@ -254,56 +258,41 @@ impl FoldAccum {
             .unwrap_or(0)
     }
 
-    pub fn normalized_real(
+    pub fn normalized_auto(
         &self,
-        product: FoldProduct,
+        antenna: usize,
         bin: usize,
         start: usize,
-        end: usize,
         norm_per_sample: f64,
-    ) -> Vec<Complex<f32>> {
-        let src = match product {
-            FoldProduct::Phased => &self.phased[bin],
-            FoldProduct::P11 => &self.p11[bin],
-            FoldProduct::P22 => &self.p22[bin],
-        };
-        (start..end)
-            .map(|k| {
-                let c = self.samples[bin][k] as f64;
-                let v = if c > 0.0 {
-                    src[k] * norm_per_sample / c
-                } else {
-                    0.0
-                };
-                Complex::new(v as f32, 0.0)
-            })
-            .collect()
+        output: &mut [Complex<f32>],
+    ) {
+        let src = &self.autos.as_ref().expect("auto correlation is enabled")[antenna][bin];
+        for (k, value) in (start..).zip(output) {
+            let c = self.samples[bin][k] as f64;
+            let v = if c > 0.0 {
+                src[k] * norm_per_sample / c
+            } else {
+                0.0
+            };
+            *value = Complex::new(v as f32, 0.0);
+        }
     }
 
-    pub fn normalized_complex(
+    pub fn normalized_cross(
         &self,
         bin: usize,
         start: usize,
-        end: usize,
         norm_per_sample: f64,
-    ) -> Vec<Complex<f32>> {
-        (start..end)
-            .map(|k| {
-                let c = self.samples[bin][k] as f64;
-                if c > 0.0 {
-                    let v = self.p12[bin][k] * (norm_per_sample / c);
-                    Complex::new(v.re as f32, v.im as f32)
-                } else {
-                    Complex::new(0.0, 0.0)
-                }
-            })
-            .collect()
+        output: &mut [Complex<f32>],
+    ) {
+        for (k, value) in (start..).zip(output) {
+            let c = self.samples[bin][k] as f64;
+            *value = if c > 0.0 {
+                let v = self.cross[bin][k] * (norm_per_sample / c);
+                Complex::new(v.re as f32, v.im as f32)
+            } else {
+                Complex::default()
+            };
+        }
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum FoldProduct {
-    Phased,
-    P11,
-    P22,
 }

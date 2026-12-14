@@ -1198,7 +1198,7 @@ mod tests {
         assert_eq!(low.output_sec, Some(1.0));
         assert_eq!(low.ant2_clock_delay_s, Some(1.707118524609375e-6));
         assert_eq!(high.ant2_clock_delay_s, Some(1.7176596209375e-6));
-        for (a, b) in low.processes.iter().zip(&high.processes) {
+        for (a, b) in low.processes.iter().zip(high.processes.iter()) {
             assert!(crate::same_validation_scan(a, b));
         }
         for bad in [

@@ -1,6 +1,22 @@
 //! Correlation and voltage synthesis on contiguous FFT bins.
 use num_complex::Complex;
 
+pub(crate) fn accumulate_chunk<T: Copy + std::ops::AddAssign>(
+    sector: &mut Vec<T>,
+    chunk: &[T],
+    first: bool,
+) {
+    if first {
+        sector.clear();
+        sector.extend_from_slice(chunk);
+    } else {
+        debug_assert_eq!(sector.len(), chunk.len());
+        for (sum, &value) in sector.iter_mut().zip(chunk) {
+            *sum += value;
+        }
+    }
+}
+
 #[inline(always)]
 pub(crate) fn phase_to_f32(phase: Complex<f64>) -> Complex<f32> {
     Complex::new(phase.re as f32, phase.im as f32)
@@ -31,15 +47,21 @@ pub(crate) fn sum_direct_voltages(
     debug_assert_eq!(reference.len(), output.len());
     debug_assert_eq!(tracked.len(), output.len());
     let (mut phases, step8) = phase_lanes(start, step);
-    for ((out, reference), tracked) in output
-        .chunks_mut(LANES)
-        .zip(reference.chunks(LANES))
-        .zip(tracked.chunks(LANES))
-    {
-        for (((y, &r), &t), phase) in out.iter_mut().zip(reference).zip(tracked).zip(&mut phases) {
-            *y = r * reference_weight + t * (tracked_weight * phase_to_f32(*phase));
+    let mut out = output.chunks_exact_mut(LANES);
+    let mut reference = reference.chunks_exact(LANES);
+    let mut tracked = tracked.chunks_exact(LANES);
+    for ((dst, r), t) in out.by_ref().zip(reference.by_ref()).zip(tracked.by_ref()) {
+        for lane in 0..LANES {
+            dst[lane] = r[lane] * reference_weight
+                + t[lane] * (tracked_weight * phase_to_f32(phases[lane]));
+        }
+        for phase in &mut phases {
             *phase *= step8;
         }
+    }
+    for (lane, dst) in out.into_remainder().iter_mut().enumerate() {
+        *dst = reference.remainder()[lane] * reference_weight
+            + tracked.remainder()[lane] * (tracked_weight * phase_to_f32(phases[lane]));
     }
 }
 
@@ -146,6 +168,26 @@ fn accumulate_direct<const ACF: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beam_sums_preserve_phase_recurrence_for_every_tail_length() {
+        let r = Complex::new(0.7, -1.25);
+        let t = Complex::new(-0.375, 2.0);
+        let w1 = Complex::new(0.2, -0.1);
+        let w2 = Complex::new(0.5, 0.3);
+        let start = Complex::from_polar(1.0, -0.2);
+        let step = Complex::from_polar(1.0, 0.016);
+        for n in 0..=4 * LANES {
+            let mut out = vec![Complex::default(); n];
+            sum_direct_voltages(&mut out, &vec![r; n], &vec![t; n], w1, w2, start, step);
+            let (mut phases, stride) = phase_lanes(start, step);
+            for (k, value) in out.into_iter().enumerate() {
+                let phase = &mut phases[k % LANES];
+                assert_eq!(value, r * w1 + t * (w2 * phase_to_f32(*phase)));
+                *phase *= stride;
+            }
+        }
+    }
 
     #[test]
     fn accumulation_matches_independent_trigonometric_reference() {

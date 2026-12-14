@@ -2069,6 +2069,7 @@ fn reused_workers_preserve_rotated_mixed_bit_products() {
                         "ARRAY",
                     ])
                     .args(phased.then_some("--phased-diagnostics"))
+                    .args((run == 1).then_some("--cpu-auto"))
                     .output()
                     .unwrap();
                 assert!(
@@ -2076,6 +2077,12 @@ fn reused_workers_preserve_rotated_mixed_bit_products() {
                     "{}",
                     String::from_utf8_lossy(&result.stderr)
                 );
+                if run == 1 && phased {
+                    let log = String::from_utf8_lossy(&result.stdout);
+                    assert!(log.contains("CPU auto: max-compute-jobs="), "{log}");
+                    assert!(log.contains("reader-queue-wait="), "{log}");
+                    assert!(log.contains("Output finalization:"), "{log}");
+                }
                 let products: std::collections::BTreeMap<_, _> = fs::read_dir(&out)
                     .unwrap()
                     .map(|e| e.unwrap().path())

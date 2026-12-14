@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use roxmltree::{Document, Node};
 
@@ -312,427 +313,500 @@ pub fn parse_xml_schedule_text(
     selected_process_index: Option<usize>,
 ) -> Result<IFileData, DynError> {
     let doc = Document::parse(xml)?;
+    IndexedSchedule::new(&doc)?.process(selected_process_index)
+}
 
-    let eop_node = doc
-        .descendants()
-        .find(|n| is_tag(*n, "eop") || is_tag(*n, "earth-orientation"));
-    let delay_model_node = doc
-        .descendants()
-        .find(|n| is_tag(*n, "delay-model") || is_tag(*n, "delay_model"));
-    let eop_file = eop_node.and_then(|n| {
-        n.attribute("file")
-            .or_else(|| n.attribute("path"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                child_text(n, "file")
-                    .or_else(|| child_text(n, "path"))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
+/// Shared XML fields and expanded baselines for a set of sequential scans.
+/// Resolve the selected stations lazily so each scan keeps its own validation.
+pub(crate) struct IndexedSchedule<'a, 'input: 'a> {
+    root: Node<'a, 'input>,
+    station_by_key: HashMap<String, Node<'a, 'input>>,
+    terminal_by_name: HashMap<String, Node<'a, 'input>>,
+    special_by_key: HashMap<String, Node<'a, 'input>>,
+    source_by_name: HashMap<&'a str, Node<'a, 'input>>,
+    first_source: Option<Node<'a, 'input>>,
+    shuffle_by_key: HashMap<String, String>,
+    clock_by_key: HashMap<String, ClockEntry>,
+    processes: Arc<[ProcessEntry]>,
+    process_epochs: Arc<[String]>,
+    eop_file: Option<PathBuf>,
+    dut1_s: Option<f64>,
+    tt_utc_s: Option<f64>,
+    xp_arcsec: Option<f64>,
+    yp_arcsec: Option<f64>,
+    model_time_offset_s: Option<f64>,
+    stream_label: Option<String>,
+    fft: Option<usize>,
+    obsfreq_mhz: Option<f64>,
+    output_hz: Option<f64>,
+    inband: Option<usize>,
+    pulsar: Option<pulsar::PulsarConfig>,
+}
+
+impl<'a, 'input: 'a> IndexedSchedule<'a, 'input> {
+    pub fn new(doc: &'a Document<'input>) -> Result<Self, DynError> {
+        let eop_node = doc
+            .descendants()
+            .find(|n| is_tag(*n, "eop") || is_tag(*n, "earth-orientation"));
+        let delay_model_node = doc
+            .descendants()
+            .find(|n| is_tag(*n, "delay-model") || is_tag(*n, "delay_model"));
+        let eop_file = eop_node.and_then(|n| {
+            n.attribute("file")
+                .or_else(|| n.attribute("path"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    child_text(n, "file")
+                        .or_else(|| child_text(n, "path"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
+        });
+        let dut1_s = eop_node
+            .map(|n| parse_opt_f64_any(n, &["dut1"]))
+            .transpose()?
+            .flatten();
+        let tt_utc_s = eop_node
+            .map(|n| parse_opt_f64_any(n, &["tt-utc", "tt_utc", "ttutc"]))
+            .transpose()?
+            .flatten();
+        let xp_arcsec = eop_node
+            .map(|n| parse_opt_f64_any(n, &["xp", "xpolar", "xp_arcsec"]))
+            .transpose()?
+            .flatten();
+        let yp_arcsec = eop_node
+            .map(|n| parse_opt_f64_any(n, &["yp", "ypolar", "yp_arcsec"]))
+            .transpose()?
+            .flatten();
+        let model_time_offset_s = delay_model_node
+            .map(|n| {
+                parse_opt_f64_any(
+                    n,
+                    &[
+                        "time-offset",
+                        "time_offset",
+                        "model-time-offset",
+                        "model_time_offset",
+                    ],
+                )
             })
-    });
-    let dut1_s = eop_node
-        .map(|n| parse_opt_f64_any(n, &["dut1"]))
-        .transpose()?
-        .flatten();
-    let tt_utc_s = eop_node
-        .map(|n| parse_opt_f64_any(n, &["tt-utc", "tt_utc", "ttutc"]))
-        .transpose()?
-        .flatten();
-    let xp_arcsec = eop_node
-        .map(|n| parse_opt_f64_any(n, &["xp", "xpolar", "xp_arcsec"]))
-        .transpose()?
-        .flatten();
-    let yp_arcsec = eop_node
-        .map(|n| parse_opt_f64_any(n, &["yp", "ypolar", "yp_arcsec"]))
-        .transpose()?
-        .flatten();
-    let model_time_offset_s = delay_model_node
-        .map(|n| {
-            parse_opt_f64_any(
-                n,
-                &[
-                    "time-offset",
-                    "time_offset",
-                    "model-time-offset",
-                    "model_time_offset",
-                ],
-            )
+            .transpose()?
+            .flatten();
+
+        let process_nodes: Vec<_> = doc
+            .descendants()
+            .filter(|n| is_tag(*n, "process"))
+            .collect();
+        if process_nodes.is_empty() {
+            return Err("process node not found in XML schedule".into());
+        }
+
+        let station_by_key: HashMap<String, Node<'_, '_>> = doc
+            .descendants()
+            .filter(|n| is_tag(*n, "station"))
+            .filter_map(|n| n.attribute("key").map(|k| (k.trim().to_string(), n)))
+            .collect();
+
+        let terminal_by_name: HashMap<String, Node<'_, '_>> = doc
+            .descendants()
+            .filter(|n| is_tag(*n, "terminal"))
+            .filter_map(|n| n.attribute("name").map(|name| (name.trim().to_string(), n)))
+            .collect();
+
+        let source_radec_by_name: HashMap<String, (String, String)> = doc
+            .descendants()
+            .filter(|n| is_tag(*n, "source"))
+            .filter_map(|n| {
+                let name = n.attribute("name")?.trim().to_string();
+                let ra = child_text(n, "ra")?.trim().to_string();
+                let dec = child_text(n, "dec")?.trim().to_string();
+                Some((name, (ra, dec)))
+            })
+            .collect();
+
+        let mut processes = Vec::new();
+        for process in &process_nodes {
+            let keys = process_station_keys(*process, &station_by_key)?;
+            push_process_entries(
+                &mut processes,
+                *process,
+                &keys,
+                &station_by_key,
+                &source_radec_by_name,
+            )?;
+        }
+        if processes.is_empty() {
+            return Err("no station baselines found in XML process entries".into());
+        }
+
+        let shuffle_by_key: HashMap<String, String> = doc
+            .descendants()
+            .filter(|n| is_tag(*n, "shuffle"))
+            .filter_map(|n| {
+                let key = n.attribute("key")?.trim().to_string();
+                let value = n.text()?.trim().to_string();
+                Some((key, value))
+            })
+            .collect();
+
+        let stream = doc
+            .descendants()
+            .find(|n| is_tag(*n, "stream"))
+            .ok_or("stream node not found in XML schedule")?;
+        let stream_label = child_text(stream, "label").map(|s| s.to_string());
+        let frequency_hz = child_text(stream, "frequency")
+            .ok_or("stream/frequency missing")?
+            .parse::<f64>()?;
+        let obsfreq_mhz = Some(frequency_hz.abs() / 1e6);
+        let fft = child_text(stream, "fft")
+            .map(|v| v.parse::<usize>())
+            .transpose()?;
+        let output_hz = child_text(stream, "output")
+            .map(parse_f64_text)
+            .transpose()?;
+        let inband = child_text(stream, "inband")
+            .map(|v| v.parse::<usize>())
+            .transpose()?;
+        let pulsar = pulsar::parse_xml_node(stream.children().find(|n| is_tag(*n, "pulsar")))?;
+
+        let special_by_key: HashMap<String, Node<'_, '_>> = stream
+            .children()
+            .filter(|n| is_tag(*n, "special"))
+            .filter_map(|n| n.attribute("key").map(|k| (k.trim().to_string(), n)))
+            .collect();
+
+        let clock_by_key: HashMap<String, ClockEntry> = doc
+            .descendants()
+            .filter(|n| is_tag(*n, "clock"))
+            .map(|n| -> Result<Option<(String, ClockEntry)>, DynError> {
+                let Some(key_attr) = n.attribute("key") else {
+                    return Ok(None);
+                };
+                let key = key_attr.trim().to_string();
+                let delay = match parse_optional_child_f64(n, "delay", 0.0) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                };
+                let rate = match parse_optional_child_f64(n, "rate", 0.0) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                };
+                let accel = match parse_optional_child_f64_any(
+                    n,
+                    &["accel", "acel", "acceleration", "accel_sps2"],
+                    0.0,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                };
+                let jerk = match parse_optional_child_f64_any(n, &["jerk", "jerk_sps3"], 0.0) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                };
+                let snap = match parse_optional_child_f64_any(n, &["snap", "snap_sps4"], 0.0) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                };
+                let epoch = child_text(n, "epoch").map(|s| s.to_string());
+                Ok(Some((
+                    key,
+                    ClockEntry {
+                        delay_s: delay,
+                        rate_sps: rate,
+                        accel_sps2: accel,
+                        jerk_sps3: jerk,
+                        snap_sps4: snap,
+                        epoch,
+                    },
+                )))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+
+        let process_epochs = processes
+            .iter()
+            .map(|p| p.epoch.clone())
+            .collect::<Vec<_>>();
+        let mut first_source = None;
+        let mut source_by_name = HashMap::new();
+        for node in doc.descendants().filter(|n| is_tag(*n, "source")) {
+            first_source.get_or_insert(node);
+            if let Some(name) = node.attribute("name") {
+                source_by_name.entry(name.trim()).or_insert(node);
+            }
+        }
+
+        Ok(Self {
+            root: doc.root_element(),
+            station_by_key,
+            terminal_by_name,
+            special_by_key,
+            source_by_name,
+            first_source,
+            shuffle_by_key,
+            clock_by_key,
+            processes: processes.into(),
+            process_epochs: process_epochs.into(),
+            eop_file,
+            dut1_s,
+            tt_utc_s,
+            xp_arcsec,
+            yp_arcsec,
+            model_time_offset_s,
+            stream_label,
+            fft,
+            obsfreq_mhz,
+            output_hz,
+            inband,
+            pulsar,
         })
-        .transpose()?
-        .flatten();
-
-    let process_nodes: Vec<_> = doc
-        .descendants()
-        .filter(|n| is_tag(*n, "process"))
-        .collect();
-    if process_nodes.is_empty() {
-        return Err("process node not found in XML schedule".into());
     }
 
-    let station_by_key: HashMap<String, Node<'_, '_>> = doc
-        .descendants()
-        .filter(|n| is_tag(*n, "station"))
-        .filter_map(|n| n.attribute("key").map(|k| (k.trim().to_string(), n)))
-        .collect();
-
-    let terminal_by_name: HashMap<String, Node<'_, '_>> = doc
-        .descendants()
-        .filter(|n| is_tag(*n, "terminal"))
-        .filter_map(|n| n.attribute("name").map(|name| (name.trim().to_string(), n)))
-        .collect();
-
-    let source_radec_by_name: HashMap<String, (String, String)> = doc
-        .descendants()
-        .filter(|n| is_tag(*n, "source"))
-        .filter_map(|n| {
-            let name = n.attribute("name")?.trim().to_string();
-            let ra = child_text(n, "ra")?.trim().to_string();
-            let dec = child_text(n, "dec")?.trim().to_string();
-            Some((name, (ra, dec)))
-        })
-        .collect();
-
-    let mut processes = Vec::new();
-    for process in &process_nodes {
-        let keys = process_station_keys(*process, &station_by_key)?;
-        push_process_entries(
-            &mut processes,
-            *process,
-            &keys,
-            &station_by_key,
-            &source_radec_by_name,
-        )?;
-    }
-    if processes.is_empty() {
-        return Err("no station baselines found in XML process entries".into());
-    }
-
-    let selected_process = if let Some(idx) = selected_process_index {
-        processes.get(idx).cloned().ok_or_else(|| {
+    pub fn process(&self, index: Option<usize>) -> Result<IFileData, DynError> {
+        let index = index.unwrap_or(0);
+        let selected_process = self.processes.get(index).ok_or_else(|| {
             format!(
                 "--process-index {} out of range (0..{})",
-                idx,
-                processes.len().saturating_sub(1)
+                index,
+                self.processes.len().saturating_sub(1)
             )
-        })?
-    } else {
-        processes[0].clone()
-    };
-    let ant1_key = selected_process
-        .ant1_station_key
-        .clone()
-        .ok_or("selected process missing ant1 station key")?;
-    let ant2_key = selected_process
-        .ant2_station_key
-        .clone()
-        .ok_or("selected process missing ant2 station key")?;
+        })?;
+        let ant1_key = selected_process
+            .ant1_station_key
+            .clone()
+            .ok_or("selected process missing ant1 station key")?;
+        let ant2_key = selected_process
+            .ant2_station_key
+            .clone()
+            .ok_or("selected process missing ant2 station key")?;
 
-    let station1 = *station_by_key
-        .get(&ant1_key)
-        .ok_or_else(|| format!("station key '{}' not found", ant1_key))?;
-    let station2 = *station_by_key
-        .get(&ant2_key)
-        .ok_or_else(|| format!("station key '{}' not found", ant2_key))?;
+        let station1 = *self
+            .station_by_key
+            .get(&ant1_key)
+            .ok_or_else(|| format!("station key '{}' not found", ant1_key))?;
+        let station2 = *self
+            .station_by_key
+            .get(&ant2_key)
+            .ok_or_else(|| format!("station key '{}' not found", ant2_key))?;
 
-    let ant1_station_name = child_text(station1, "name").map(|s| s.to_string());
-    let ant2_station_name = child_text(station2, "name").map(|s| s.to_string());
-    let ant1_ecef_m = parse_station_ecef(station1)?;
-    let ant2_ecef_m = parse_station_ecef(station2)?;
-    let atmosphere = crate::atmosphere::parse_xml(doc.root_element(), station1, station2)?;
+        let ant1_station_name = child_text(station1, "name").map(|s| s.to_string());
+        let ant2_station_name = child_text(station2, "name").map(|s| s.to_string());
+        let ant1_ecef_m = parse_station_ecef(station1)?;
+        let ant2_ecef_m = parse_station_ecef(station2)?;
+        let atmosphere = crate::atmosphere::parse_xml(self.root, station1, station2)?;
 
-    let term1_name = child_text(station1, "terminal").map(|s| s.to_string());
-    let term2_name = child_text(station2, "terminal").map(|s| s.to_string());
-    let term1 = term1_name
-        .as_deref()
-        .and_then(|name| terminal_by_name.get(name).copied());
-    let term2 = term2_name
-        .as_deref()
-        .and_then(|name| terminal_by_name.get(name).copied());
+        let term1_name = child_text(station1, "terminal").map(|s| s.to_string());
+        let term2_name = child_text(station2, "terminal").map(|s| s.to_string());
+        let term1 = term1_name
+            .as_deref()
+            .and_then(|name| self.terminal_by_name.get(name).copied());
+        let term2 = term2_name
+            .as_deref()
+            .and_then(|name| self.terminal_by_name.get(name).copied());
 
-    let speed1 = term1
-        .and_then(|t| child_text(t, "speed"))
-        .map(|v| v.parse::<f64>())
-        .transpose()?;
-    let speed2 = term2
-        .and_then(|t| child_text(t, "speed"))
-        .map(|v| v.parse::<f64>())
-        .transpose()?;
-    let ant1_sampling_hz = speed1.or(speed2);
-    let ant2_sampling_hz = speed2.or(speed1);
-    let sampling_hz = ant1_sampling_hz
-        .zip(ant2_sampling_hz)
-        .map(|(a, b)| a.min(b));
-    let ant1_bit = term1
-        .and_then(|t| child_text(t, "bit"))
-        .map(|v| v.parse::<usize>())
-        .transpose()?;
-    let ant2_bit = term2
-        .and_then(|t| child_text(t, "bit"))
-        .map(|v| v.parse::<usize>())
-        .transpose()?;
-    let ant1_level = term1
-        .and_then(|t| child_text(t, "level"))
-        .map(|s| s.to_string());
-    let ant2_level = term2
-        .and_then(|t| child_text(t, "level"))
-        .map(|s| s.to_string());
+        let speed1 = term1
+            .and_then(|t| child_text(t, "speed"))
+            .map(|v| v.parse::<f64>())
+            .transpose()?;
+        let speed2 = term2
+            .and_then(|t| child_text(t, "speed"))
+            .map(|v| v.parse::<f64>())
+            .transpose()?;
+        let ant1_sampling_hz = speed1.or(speed2);
+        let ant2_sampling_hz = speed2.or(speed1);
+        let sampling_hz = ant1_sampling_hz
+            .zip(ant2_sampling_hz)
+            .map(|(a, b)| a.min(b));
+        let ant1_bit = term1
+            .and_then(|t| child_text(t, "bit"))
+            .map(|v| v.parse::<usize>())
+            .transpose()?;
+        let ant2_bit = term2
+            .and_then(|t| child_text(t, "bit"))
+            .map(|v| v.parse::<usize>())
+            .transpose()?;
+        let ant1_level = term1
+            .and_then(|t| child_text(t, "level"))
+            .map(|s| s.to_string());
+        let ant2_level = term2
+            .and_then(|t| child_text(t, "level"))
+            .map(|s| s.to_string());
 
-    let shuffle_by_key: HashMap<String, String> = doc
-        .descendants()
-        .filter(|n| is_tag(*n, "shuffle"))
-        .filter_map(|n| {
-            let key = n.attribute("key")?.trim().to_string();
-            let value = n.text()?.trim().to_string();
-            Some((key, value))
+        let ant1_shuffle = self.shuffle_by_key.get(&ant1_key).cloned();
+        let ant2_shuffle = self.shuffle_by_key.get(&ant2_key).cloned();
+        let default_sideband = "USB";
+        let sp1 = self.special_by_key.get(&ant1_key).copied();
+        let sp2 = self.special_by_key.get(&ant2_key).copied();
+        let ant1_sideband = Some(
+            sp1.and_then(|n| child_text(n, "sideband"))
+                .unwrap_or(default_sideband)
+                .to_uppercase(),
+        );
+        let ant2_sideband = Some(
+            sp2.and_then(|n| child_text(n, "sideband"))
+                .unwrap_or(default_sideband)
+                .to_uppercase(),
+        );
+        let ant1_rotation_hz = sp1
+            .map(|n| parse_opt_f64(n, "rotation"))
+            .transpose()?
+            .flatten();
+        let ant2_rotation_hz = sp2
+            .map(|n| parse_opt_f64(n, "rotation"))
+            .transpose()?
+            .flatten();
+        let ant1_rotation2_hz = sp1
+            .map(|n| parse_opt_f64(n, "rotation2"))
+            .transpose()?
+            .flatten();
+        let ant2_rotation2_hz = sp2
+            .map(|n| parse_opt_f64(n, "rotation2"))
+            .transpose()?
+            .flatten();
+
+        let clock1 = self
+            .clock_by_key
+            .get(&ant1_key)
+            .cloned()
+            .unwrap_or(ClockEntry {
+                delay_s: 0.0,
+                rate_sps: 0.0,
+                accel_sps2: 0.0,
+                jerk_sps3: 0.0,
+                snap_sps4: 0.0,
+                epoch: None,
+            });
+        let clock2 = self
+            .clock_by_key
+            .get(&ant2_key)
+            .cloned()
+            .unwrap_or(ClockEntry {
+                delay_s: 0.0,
+                rate_sps: 0.0,
+                accel_sps2: 0.0,
+                jerk_sps3: 0.0,
+                snap_sps4: 0.0,
+                epoch: None,
+            });
+        let delay1 = clock1.delay_s;
+        let rate1 = clock1.rate_sps;
+        let accel1 = clock1.accel_sps2;
+        let jerk1 = clock1.jerk_sps3;
+        let snap1 = clock1.snap_sps4;
+        let delay2 = clock2.delay_s;
+        let rate2 = clock2.rate_sps;
+        let accel2 = clock2.accel_sps2;
+        let jerk2 = clock2.jerk_sps3;
+        let snap2 = clock2.snap_sps4;
+        let clock_delay_s = Some(delay2 - delay1);
+        let clock_rate_sps = Some(rate2 - rate1);
+        let clock_accel_sps2 = Some(accel2 - accel1);
+        let clock_jerk_sps3 = Some(jerk2 - jerk1);
+        let clock_snap_sps4 = Some(snap2 - snap1);
+
+        let source_name = selected_process.object.clone();
+        let source_node = source_name
+            .as_deref()
+            .and_then(|name| self.source_by_name.get(name).copied())
+            .or(self.first_source)
+            .ok_or("source node not found in XML schedule")?;
+        let ra = selected_process
+            .ra
+            .clone()
+            .or_else(|| child_text(source_node, "ra").map(|s| s.to_string()))
+            .ok_or("source/ra missing")?;
+        let dec = selected_process
+            .dec
+            .clone()
+            .or_else(|| child_text(source_node, "dec").map(|s| s.to_string()))
+            .ok_or("source/dec missing")?;
+        let obsfreq_mhz = self.obsfreq_mhz;
+        let process_skip_sec = Some(selected_process.skip_sec);
+        let process_length_sec = selected_process.length_sec;
+
+        let ant1_bw_mhz = ant1_sampling_hz.map(|fs| fs / 2e6);
+        let ant2_bw_mhz = ant2_sampling_hz.map(|fs| fs / 2e6);
+        let ant1_center_mhz = if let (Some(obs), Some(bw)) = (obsfreq_mhz, ant1_bw_mhz) {
+            Some(obs + ant1_rotation_hz.unwrap_or(0.0) / 1e6 + 0.5 * bw)
+        } else {
+            None
+        };
+        let ant2_center_mhz = if let (Some(obs), Some(bw)) = (obsfreq_mhz, ant2_bw_mhz) {
+            Some(obs + ant2_rotation_hz.unwrap_or(0.0) / 1e6 + 0.5 * bw)
+        } else {
+            None
+        };
+        Ok(IFileData {
+            ra,
+            dec,
+            epoch: Some(selected_process.epoch.clone()),
+            source: source_name,
+            stream_label: self.stream_label.clone(),
+            fft: self.fft,
+            output_sec: self.output_hz,
+            inband: self.inband,
+            pulsar: self.pulsar.clone(),
+            sampling_hz,
+            ant1_sampling_hz,
+            ant2_sampling_hz,
+            ant1_bit,
+            ant2_bit,
+            ant1_level,
+            ant2_level,
+            ant1_shuffle,
+            ant2_shuffle,
+            obsfreq_mhz,
+            clock_delay_s,
+            clock_rate_sps,
+            clock_accel_sps2,
+            clock_jerk_sps3,
+            clock_snap_sps4,
+            ant1_clock_delay_s: Some(delay1),
+            ant2_clock_delay_s: Some(delay2),
+            ant1_clock_rate_sps: Some(rate1),
+            ant2_clock_rate_sps: Some(rate2),
+            ant1_clock_accel_sps2: Some(accel1),
+            ant2_clock_accel_sps2: Some(accel2),
+            ant1_clock_jerk_sps3: Some(jerk1),
+            ant2_clock_jerk_sps3: Some(jerk2),
+            ant1_clock_snap_sps4: Some(snap1),
+            ant2_clock_snap_sps4: Some(snap2),
+            ant1_clock_epoch: clock1.epoch,
+            ant2_clock_epoch: clock2.epoch,
+            ant1_sideband,
+            ant2_sideband,
+            ant1_rotation_hz,
+            ant2_rotation_hz,
+            ant1_rotation2_hz,
+            ant2_rotation2_hz,
+            ant1_center_mhz,
+            ant2_center_mhz,
+            ant1_bw_mhz,
+            ant2_bw_mhz,
+            ant1_station_name,
+            ant2_station_name,
+            ant1_station_key: Some(ant1_key),
+            ant2_station_key: Some(ant2_key),
+            ant1_ecef_m,
+            ant2_ecef_m,
+            process_epochs: Arc::clone(&self.process_epochs),
+            process_skip_sec,
+            process_length_sec,
+            processes: Arc::clone(&self.processes),
+            model_time_offset_s: self.model_time_offset_s,
+            dut1_s: self.dut1_s,
+            tt_utc_s: self.tt_utc_s,
+            xp_arcsec: self.xp_arcsec,
+            yp_arcsec: self.yp_arcsec,
+            eop_file: self.eop_file.clone(),
+            atmosphere,
         })
-        .collect();
-    let ant1_shuffle = shuffle_by_key.get(&ant1_key).cloned();
-    let ant2_shuffle = shuffle_by_key.get(&ant2_key).cloned();
-
-    let stream = doc
-        .descendants()
-        .find(|n| is_tag(*n, "stream"))
-        .ok_or("stream node not found in XML schedule")?;
-    let stream_label = child_text(stream, "label").map(|s| s.to_string());
-    let frequency_hz = child_text(stream, "frequency")
-        .ok_or("stream/frequency missing")?
-        .parse::<f64>()?;
-    let obsfreq_mhz = Some(frequency_hz.abs() / 1e6);
-    let fft = child_text(stream, "fft")
-        .map(|v| v.parse::<usize>())
-        .transpose()?;
-    let output_hz = child_text(stream, "output")
-        .map(parse_f64_text)
-        .transpose()?;
-    let inband = child_text(stream, "inband")
-        .map(|v| v.parse::<usize>())
-        .transpose()?;
-    let pulsar = pulsar::parse_xml_node(stream.children().find(|n| is_tag(*n, "pulsar")))?;
-
-    let default_sideband = "USB";
-    let special_by_key: HashMap<String, Node<'_, '_>> = stream
-        .children()
-        .filter(|n| is_tag(*n, "special"))
-        .filter_map(|n| n.attribute("key").map(|k| (k.trim().to_string(), n)))
-        .collect();
-    let sp1 = special_by_key.get(&ant1_key).copied();
-    let sp2 = special_by_key.get(&ant2_key).copied();
-    let ant1_sideband = Some(
-        sp1.and_then(|n| child_text(n, "sideband"))
-            .unwrap_or(default_sideband)
-            .to_uppercase(),
-    );
-    let ant2_sideband = Some(
-        sp2.and_then(|n| child_text(n, "sideband"))
-            .unwrap_or(default_sideband)
-            .to_uppercase(),
-    );
-    let ant1_rotation_hz = sp1
-        .map(|n| parse_opt_f64(n, "rotation"))
-        .transpose()?
-        .flatten();
-    let ant2_rotation_hz = sp2
-        .map(|n| parse_opt_f64(n, "rotation"))
-        .transpose()?
-        .flatten();
-    let ant1_rotation2_hz = sp1
-        .map(|n| parse_opt_f64(n, "rotation2"))
-        .transpose()?
-        .flatten();
-    let ant2_rotation2_hz = sp2
-        .map(|n| parse_opt_f64(n, "rotation2"))
-        .transpose()?
-        .flatten();
-
-    let clock_by_key: HashMap<String, ClockEntry> = doc
-        .descendants()
-        .filter(|n| is_tag(*n, "clock"))
-        .map(|n| -> Result<Option<(String, ClockEntry)>, DynError> {
-            let Some(key_attr) = n.attribute("key") else {
-                return Ok(None);
-            };
-            let key = key_attr.trim().to_string();
-            let delay = match parse_optional_child_f64(n, "delay", 0.0) {
-                Ok(v) => v,
-                Err(e) => return Err(e),
-            };
-            let rate = match parse_optional_child_f64(n, "rate", 0.0) {
-                Ok(v) => v,
-                Err(e) => return Err(e),
-            };
-            let accel = match parse_optional_child_f64_any(
-                n,
-                &["accel", "acel", "acceleration", "accel_sps2"],
-                0.0,
-            ) {
-                Ok(v) => v,
-                Err(e) => return Err(e),
-            };
-            let jerk = match parse_optional_child_f64_any(n, &["jerk", "jerk_sps3"], 0.0) {
-                Ok(v) => v,
-                Err(e) => return Err(e),
-            };
-            let snap = match parse_optional_child_f64_any(n, &["snap", "snap_sps4"], 0.0) {
-                Ok(v) => v,
-                Err(e) => return Err(e),
-            };
-            let epoch = child_text(n, "epoch").map(|s| s.to_string());
-            Ok(Some((
-                key,
-                ClockEntry {
-                    delay_s: delay,
-                    rate_sps: rate,
-                    accel_sps2: accel,
-                    jerk_sps3: jerk,
-                    snap_sps4: snap,
-                    epoch,
-                },
-            )))
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect();
-    let clock1 = clock_by_key.get(&ant1_key).cloned().unwrap_or(ClockEntry {
-        delay_s: 0.0,
-        rate_sps: 0.0,
-        accel_sps2: 0.0,
-        jerk_sps3: 0.0,
-        snap_sps4: 0.0,
-        epoch: None,
-    });
-    let clock2 = clock_by_key.get(&ant2_key).cloned().unwrap_or(ClockEntry {
-        delay_s: 0.0,
-        rate_sps: 0.0,
-        accel_sps2: 0.0,
-        jerk_sps3: 0.0,
-        snap_sps4: 0.0,
-        epoch: None,
-    });
-    let delay1 = clock1.delay_s;
-    let rate1 = clock1.rate_sps;
-    let accel1 = clock1.accel_sps2;
-    let jerk1 = clock1.jerk_sps3;
-    let snap1 = clock1.snap_sps4;
-    let delay2 = clock2.delay_s;
-    let rate2 = clock2.rate_sps;
-    let accel2 = clock2.accel_sps2;
-    let jerk2 = clock2.jerk_sps3;
-    let snap2 = clock2.snap_sps4;
-    let clock_delay_s = Some(delay2 - delay1);
-    let clock_rate_sps = Some(rate2 - rate1);
-    let clock_accel_sps2 = Some(accel2 - accel1);
-    let clock_jerk_sps3 = Some(jerk2 - jerk1);
-    let clock_snap_sps4 = Some(snap2 - snap1);
-
-    let source_name = selected_process.object.clone();
-    let source_node = if let Some(name) = source_name.as_deref() {
-        doc.descendants()
-            .find(|n| is_tag(*n, "source") && n.attribute("name").map(str::trim) == Some(name))
-            .or_else(|| doc.descendants().find(|n| is_tag(*n, "source")))
-    } else {
-        doc.descendants().find(|n| is_tag(*n, "source"))
     }
-    .ok_or("source node not found in XML schedule")?;
-    let ra = selected_process
-        .ra
-        .clone()
-        .or_else(|| child_text(source_node, "ra").map(|s| s.to_string()))
-        .ok_or("source/ra missing")?;
-    let dec = selected_process
-        .dec
-        .clone()
-        .or_else(|| child_text(source_node, "dec").map(|s| s.to_string()))
-        .ok_or("source/dec missing")?;
-
-    let process_epochs = processes
-        .iter()
-        .map(|p| p.epoch.clone())
-        .collect::<Vec<_>>();
-    let process_skip_sec = Some(selected_process.skip_sec);
-    let process_length_sec = selected_process.length_sec;
-
-    let ant1_bw_mhz = ant1_sampling_hz.map(|fs| fs / 2e6);
-    let ant2_bw_mhz = ant2_sampling_hz.map(|fs| fs / 2e6);
-    let ant1_center_mhz = if let (Some(obs), Some(bw)) = (obsfreq_mhz, ant1_bw_mhz) {
-        Some(obs + ant1_rotation_hz.unwrap_or(0.0) / 1e6 + 0.5 * bw)
-    } else {
-        None
-    };
-    let ant2_center_mhz = if let (Some(obs), Some(bw)) = (obsfreq_mhz, ant2_bw_mhz) {
-        Some(obs + ant2_rotation_hz.unwrap_or(0.0) / 1e6 + 0.5 * bw)
-    } else {
-        None
-    };
-
-    Ok(IFileData {
-        ra,
-        dec,
-        epoch: Some(selected_process.epoch.clone()),
-        source: source_name,
-        stream_label,
-        fft,
-        output_sec: output_hz,
-        inband,
-        pulsar,
-        sampling_hz,
-        ant1_sampling_hz,
-        ant2_sampling_hz,
-        ant1_bit,
-        ant2_bit,
-        ant1_level,
-        ant2_level,
-        ant1_shuffle,
-        ant2_shuffle,
-        obsfreq_mhz,
-        clock_delay_s,
-        clock_rate_sps,
-        clock_accel_sps2,
-        clock_jerk_sps3,
-        clock_snap_sps4,
-        ant1_clock_delay_s: Some(delay1),
-        ant2_clock_delay_s: Some(delay2),
-        ant1_clock_rate_sps: Some(rate1),
-        ant2_clock_rate_sps: Some(rate2),
-        ant1_clock_accel_sps2: Some(accel1),
-        ant2_clock_accel_sps2: Some(accel2),
-        ant1_clock_jerk_sps3: Some(jerk1),
-        ant2_clock_jerk_sps3: Some(jerk2),
-        ant1_clock_snap_sps4: Some(snap1),
-        ant2_clock_snap_sps4: Some(snap2),
-        ant1_clock_epoch: clock1.epoch,
-        ant2_clock_epoch: clock2.epoch,
-        ant1_sideband,
-        ant2_sideband,
-        ant1_rotation_hz,
-        ant2_rotation_hz,
-        ant1_rotation2_hz,
-        ant2_rotation2_hz,
-        ant1_center_mhz,
-        ant2_center_mhz,
-        ant1_bw_mhz,
-        ant2_bw_mhz,
-        ant1_station_name,
-        ant2_station_name,
-        ant1_station_key: Some(ant1_key),
-        ant2_station_key: Some(ant2_key),
-        ant1_ecef_m,
-        ant2_ecef_m,
-        process_epochs,
-        process_skip_sec,
-        process_length_sec,
-        processes,
-        model_time_offset_s,
-        dut1_s,
-        tt_utc_s,
-        xp_arcsec,
-        yp_arcsec,
-        eop_file,
-        atmosphere,
-    })
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -96,19 +96,27 @@ resources, disk, memory bandwidth and power/thermal limits remain shared
 resources. See
 [CPU affinity and concurrent execution](docs/fx-corr-affinity.md).
 
-For normal correlation, add `--cpu-auto` to adapt the number of simultaneous
+For either program, add `--cpu-auto` to adapt the number of simultaneous
 compute jobs to measured input supply. `--cpu N` remains the total CPU limit,
 including the reserved I/O CPU. The worker pool stays allocated; fewer jobs
-let unused workers wait. Input read/delay preparation and compute time are
+let unused workers wait. Input reads, delay preparation, bit histograms and compute time are
 sampled throughout the run, so an initially fast cached region does not fix
 the choice for the whole observation. Changes appear as `CPU auto: compute-jobs`.
 This balances work under variable input; it does not guarantee shorter elapsed
-time or constant CPU utilization. See [validation](docs/fx-corr-cpu-auto.md).
+time or constant CPU utilization. The `Pipeline waits` line separates time
+spent waiting for input (`recv-wait`) from time the reader spends waiting to
+hand off or reuse buffers (`reader-queue-wait`). The timings overlap.
+See [CPU and storage tuning](docs/fx-corr-cpu-auto.md).
 
 
-Normal correlation reads bounded chunks independently of the XML integration
-interval. The automatic chunk target is 16 MiB per input pair (up to 32768
-frames), with two ready chunks and four reusable buffer slots. Integer-delay
+Both programs distribute runs of adjacent FFT frames to available workers
+within each input chunk. The RAW output remains in time order. Parallel
+accumulation can change the last bits of floating-point sums.
+
+The automatic chunk target is 8 MiB per input pair, independent of the XML
+integration interval. For long FFTs, the target grows toward eight frames per
+compute worker, up to 16 MiB. Chunks contain 1 to 32768 frames, with two
+ready chunks and four reusable buffer slots by default. Integer-delay
 boundary samples are included as needed. `--chunk-frames` and
 `--pipeline-depth` override these defaults. Linux pins input readers and output
 writes to the I/O CPU and excludes it from the compute workers' CPU list.
@@ -423,8 +431,9 @@ USB sideband 指定ではない。
 | `--output DIR` | raw、meta、diagnostic の出力先 |
 | `--phased-name NAME` | 仮想局名。default `YAMAGU66` |
 | `--cpu N` | I/O 用1論理CPUを含む総数。計算は N−1、N=1 は共用 |
+| `--cpu-auto` | 入力待ちに応じて同時計算数を調整。CPU の予約数は維持。 `--buffer-seconds` と併用不可 |
 | `--no-affinity` | 計算 worker 数を維持し、CPU 固定・プロセス間 CPU 予約を解除。OS の許可 CPU 集合内で実行 |
-| `--chunk-frames N` | 内部読み込み単位。XML の積算時間とは独立。既定は2局合計約16 MiB以下 |
+| `--chunk-frames N` | 内部読み込み単位。XML の積算時間とは独立。既定は2局合計約8 MiB、長い FFT では約16 MiB まで拡大 |
 | `--usb` | USB 接続 storage 向けの読み出し調整 |
 | `--tsys/--gain/--sefd/--diameter/--eta` | 局別の感度重み |
 | `--phased-diagnostics` | 入力 ACF、短基線 XCF、合成前量子化 ACF、plot を追加 |
@@ -2836,6 +2845,7 @@ state.
 
 | Version | Summary |
 |---|---|
+| `4.2.0` | Adds dynamic worker distribution for correlation and phased-array synthesis, and extends `--cpu-auto` to phased-array runs. Reduces FFT working memory and input chunk size, speeds up retained-band FFTs, packed histograms, voltage summation and quantization, and reports reader/compute queue waits. |
 | `4.1.0` | Adds delay- and fringe-corrected phased-array voltage synthesis with metadata for downstream VLBI correlation. Preserves exact requested observation intervals for unequal-rate inputs by processing partial final FFT frames and normalizing by valid samples. |
 | `4.0.0` | Adds pre-FFT complex fringe rotation for accurate spectral-line correlations and short-window/integration controls for pulsar and FRB processing. Removes station-name-specific frequency-bin shifts and unused XCF implementation. Improves correlation hot-path memory reuse, read/decode reporting and sub-second timestamps. |
 | `3.12.0` | Correlates unequal station sampling rates using equal-duration native FFTs and the common RF band. Adds native delay tracking, FFT-origin phase alignment, per-station power normalization, narrow-band output metadata and synthetic containment tests. |

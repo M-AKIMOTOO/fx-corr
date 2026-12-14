@@ -515,14 +515,14 @@ pub struct Args {
 
     #[arg(
         long,
-        help = "Adapt simultaneous compute jobs to measured input supply (--cpu is the total CPU limit; yi-corr only)"
+        help = "Adapt simultaneous compute jobs to measured input supply (--cpu is the total CPU limit)"
     )]
     pub cpu_auto: bool,
 
     #[arg(
         long,
         value_name = "N",
-        help = "Reader chunk size [frames], independent of output integration (auto: up to 16 MiB per input pair)"
+        help = "Reader chunk size [frames], independent of output integration (auto: target 8 MiB per input pair, up to 16 MiB for long FFTs)"
     )]
     pub chunk_frames: Option<usize>,
 

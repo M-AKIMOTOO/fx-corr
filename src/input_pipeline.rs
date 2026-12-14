@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Instant;
 
-use crate::utils::DynError;
+use crate::utils::{DecodePlan, DynError};
 use crate::{compute_frame_delay_entry, DelayEvalConfig, FrameDelayEntry, PackedSampleReader};
 
 // Bound hints to the current and next chunk, never the entire input file.
@@ -50,11 +52,12 @@ pub(crate) struct Block {
     pub frame: usize,
     pub starts: [u64; 2],
     // Original sector-relative frame origin minus this read window's origin.
-    pub offsets: [i64; 2],
+    pub offsets: [i128; 2],
     pub raw: [Vec<u8>; 2],
     pub delays: Vec<FrameDelayEntry>,
     pub delay_s: f64,
     pub read_s: f64,
+    pub histogram_s: f64,
 }
 
 impl Block {
@@ -68,6 +71,7 @@ impl Block {
             delays: Vec::new(),
             delay_s: 0.0,
             read_s: 0.0,
+            histogram_s: 0.0,
         }
     }
 }
@@ -82,7 +86,7 @@ fn read_window(
     samples: u64,
     word: u64,
     antenna: usize,
-) -> (u64, u64, i64) {
+) -> (u64, u64, i128) {
     let mut lo = samples as i128;
     let mut hi = 0_i128;
     for (i, d) in delays.iter().enumerate() {
@@ -100,15 +104,11 @@ fn read_window(
         }
     }
     if hi <= lo {
-        return (0, 0, i64::try_from(base).expect("frame origin exceeds i64"));
+        return (0, 0, base);
     }
     let start = lo as u64 / word * word;
-    let end = ((hi as u64).div_ceil(word) * word).min(samples);
-    (
-        start,
-        end - start,
-        i64::try_from(base - start as i128).expect("read offset exceeds i64"),
-    )
+    let end = (hi as u64).div_ceil(word).saturating_mul(word).min(samples);
+    (start, end - start, base - start as i128)
 }
 
 fn read_into(
@@ -117,7 +117,7 @@ fn read_into(
     start: u64,
     samples: u64,
     bits: usize,
-) -> Result<(), DynError> {
+) -> Result<usize, DynError> {
     let bytes = usize::try_from((samples as u128 * bits as u128).div_ceil(8))?;
     if bytes > buf.capacity() {
         buf.try_reserve_exact(bytes - buf.len())?;
@@ -137,6 +137,7 @@ struct ReadBatch {
     start: u64,
     samples: u64,
     bytes: usize,
+    bytes_read: usize,
 }
 impl ReadBatch {
     fn new(bytes: usize) -> Self {
@@ -145,6 +146,7 @@ impl ReadBatch {
             start: 0,
             samples: 0,
             bytes,
+            bytes_read: 0,
         }
     }
 
@@ -156,11 +158,11 @@ impl ReadBatch {
         samples: u64,
         end: u64,
         bits: usize,
-    ) -> Result<(), DynError> {
+    ) -> Result<usize, DynError> {
         let len = usize::try_from((samples as u128 * bits as u128).div_ceil(8))?;
         if samples == 0 {
             out.clear();
-            return Ok(());
+            return Ok(0);
         }
         if self.bytes == 0 || len >= self.bytes {
             return read_into(reader, out, start, samples, bits);
@@ -175,7 +177,7 @@ impl ReadBatch {
             let count = (self.bytes as u64 * 8 / bits as u64)
                 .max(samples)
                 .min(end.saturating_sub(start));
-            read_into(reader, &mut self.raw, start, count, bits)?;
+            self.bytes_read = read_into(reader, &mut self.raw, start, count, bits)?;
             self.start = start;
             self.samples = count;
         }
@@ -183,7 +185,155 @@ impl ReadBatch {
         out.clear();
         out.try_reserve(len)?;
         out.extend_from_slice(&self.raw[offset..offset + len]);
+        Ok(self.bytes_read.saturating_sub(offset).min(len))
+    }
+}
+
+/// One row of bit-code statistics per second on a station's native sample clock.
+/// The observations for the variance are the FFT windows within that second.
+pub(crate) struct BitHistogram {
+    path: PathBuf,
+    partial: PathBuf,
+    writer: BufWriter<File>,
+    plan: Arc<DecodePlan>,
+    sampling_hz: f64,
+    epoch: (u32, u32),
+    second: u64,
+    samples: u64,
+    counts: Vec<u64>,
+    frame_counts: Vec<u64>,
+    weighted_squares: Vec<f64>,
+}
+
+impl BitHistogram {
+    pub fn create(
+        path: PathBuf,
+        plan: Arc<DecodePlan>,
+        sampling_hz: f64,
+        epoch: (u32, u32),
+    ) -> Result<Self, DynError> {
+        let bits = plan.histogram_bits();
+        let codes = 1_usize << bits;
+        let partial = path.with_extension(format!("txt.{}.part", std::process::id()));
+        let writer = BufWriter::new(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&partial)?,
+        );
+        let mut result = Self {
+            path,
+            partial,
+            writer,
+            plan,
+            sampling_hz,
+            epoch,
+            second: 0,
+            samples: 0,
+            counts: vec![0; codes],
+            frame_counts: vec![0; codes],
+            weighted_squares: vec![0.0; codes],
+        };
+        write!(result.writer, "start_utc")?;
+        for prefix in ["", "std_"] {
+            for code in 0..codes {
+                write!(result.writer, ",{prefix}{code:0bits$b}")?;
+            }
+        }
+        writeln!(result.writer)?;
+        Ok(result)
+    }
+
+    fn add_frame(
+        &mut self,
+        raw: &[u8],
+        valid_samples: usize,
+        raw_start: i128,
+        frame_start: u64,
+        frame_samples: usize,
+    ) -> Result<(), DynError> {
+        let end = frame_start + frame_samples as u64;
+        let mut pos = frame_start;
+        while pos < end {
+            let second = (pos as f64 / self.sampling_hz).floor() as u64;
+            let next = (((second + 1) as f64 * self.sampling_hz).ceil() as u64)
+                .max(pos + 1)
+                .min(end);
+            let lo =
+                (raw_start + (pos - frame_start) as i128).clamp(0, valid_samples as i128) as usize;
+            let hi =
+                (raw_start + (next - frame_start) as i128).clamp(0, valid_samples as i128) as usize;
+            pos = next;
+            if lo >= hi {
+                continue;
+            }
+            if second != self.second {
+                self.write_row()?;
+                self.second = second;
+            }
+
+            self.frame_counts.fill(0);
+            self.plan.count_codes(raw, lo, hi, &mut self.frame_counts);
+            let n = (hi - lo) as f64;
+            for ((total, squares), &count) in self
+                .counts
+                .iter_mut()
+                .zip(&mut self.weighted_squares)
+                .zip(&self.frame_counts)
+            {
+                *total += count;
+                let count = count as f64;
+                *squares += count * count / n;
+            }
+            self.samples += (hi - lo) as u64;
+        }
         Ok(())
+    }
+
+    fn write_row(&mut self) -> Result<(), DynError> {
+        if self.samples == 0 {
+            return Ok(());
+        }
+        let second = i64::from(self.epoch.0) + i64::try_from(self.second)?;
+        let tag = crate::cor::unix_seconds_to_yyyydddhhmmss(second)?;
+        let ns = self.epoch.1;
+        write!(
+            self.writer,
+            "{}/{} {}:{}:{}.{ns:09}",
+            &tag[..4],
+            &tag[4..7],
+            &tag[7..9],
+            &tag[9..11],
+            &tag[11..13]
+        )?;
+        let total = self.samples as f64;
+        for &count in &self.counts {
+            let percent = 100.0 * count as f64 / total;
+            write!(self.writer, ",{percent:.2}")?;
+        }
+        for (&count, &squares) in self.counts.iter().zip(&self.weighted_squares) {
+            let mean = count as f64 / total;
+            let stddev = (squares / total - mean * mean).max(0.0).sqrt() * 100.0;
+            write!(self.writer, ",{stddev:.2}")?;
+        }
+        writeln!(self.writer)?;
+        self.samples = 0;
+        self.counts.fill(0);
+        self.weighted_squares.fill(0.0);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), DynError> {
+        self.write_row()?;
+        self.writer.flush()?;
+        std::fs::rename(&self.partial, &self.path)?;
+        Ok(())
+    }
+}
+
+impl Drop for BitHistogram {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.partial);
     }
 }
 
@@ -207,7 +357,7 @@ pub(crate) struct Pipeline {
     ready_frames: Arc<AtomicUsize>,
     ready: Option<mpsc::Receiver<Result<Block, String>>>,
     recycle: Option<mpsc::SyncSender<Block>>,
-    handle: Option<thread::JoinHandle<()>>,
+    handle: Option<thread::JoinHandle<std::time::Duration>>,
 }
 
 impl Pipeline {
@@ -224,6 +374,7 @@ impl Pipeline {
         read_batch_bytes: usize,
         core: Option<core_affinity::CoreId>,
         produced: Arc<AtomicUsize>,
+        mut histograms: [Option<BitHistogram>; 2],
     ) -> Self {
         let (ready_tx, ready) = mpsc::sync_channel(depth);
         let ready_frames = Arc::new(AtomicUsize::new(0));
@@ -234,6 +385,7 @@ impl Pipeline {
             recycle.send(Block::empty()).unwrap();
         }
         let handle = thread::spawn(move || {
+            let mut queue_wait = std::time::Duration::ZERO;
             if let Some(core) = core {
                 let _ = crate::affinity::set_current_thread_core(core);
             }
@@ -248,7 +400,8 @@ impl Pipeline {
                     // Optional second persistent reader for separate USB devices.
                     let (request_tx, request_rx) =
                         mpsc::sync_channel::<(Vec<u8>, u64, u64, u64)>(0);
-                    let (reply_tx, reply_rx) = mpsc::sync_channel::<Result<Vec<u8>, DynError>>(0);
+                    let (reply_tx, reply_rx) =
+                        mpsc::sync_channel::<Result<(Vec<u8>, usize), DynError>>(0);
                     let mut serial_r2 = Some(r2);
                     if concurrent {
                         let mut r2 = serial_r2.take().unwrap();
@@ -257,7 +410,7 @@ impl Pipeline {
                             while let Ok((mut buf, start, samples, end)) = request_rx.recv() {
                                 let result = batch
                                     .read(&mut r2, &mut buf, start, samples, end, bits[1])
-                                    .map(|()| buf);
+                                    .map(|bytes_read| (buf, bytes_read));
                                 if reply_tx.send(result).is_err() {
                                     break;
                                 }
@@ -270,9 +423,11 @@ impl Pipeline {
                     for (si, sector) in sectors.iter().enumerate() {
                         let frames = sector.integration.frame_count(output_fft);
                         for frame in (0..frames).step_by(chunk_frames) {
+                            let waiting = Instant::now();
                             let Ok(mut block) = free.recv() else {
                                 return Ok(());
                             };
+                            queue_wait += waiting.elapsed();
                             let nf = chunk_frames.min(frames - frame);
                             let last_samples =
                                 sector.integration.frame_samples(frame + nf - 1, output_fft);
@@ -335,8 +490,9 @@ impl Pipeline {
                                 bits[0],
                             );
                             let second = if concurrent {
-                                reply_rx.recv()?.map(|buf| {
+                                reply_rx.recv()?.map(|(buf, bytes_read)| {
                                     block.raw[1] = buf;
+                                    bytes_read
                                 })
                             } else {
                                 batch2.read(
@@ -348,13 +504,53 @@ impl Pipeline {
                                     bits[1],
                                 )
                             };
-                            first?;
-                            second?;
+                            let bytes_read = [first?, second?];
                             block.read_s = read_start.elapsed().as_secs_f64();
+                            let hist_start =
+                                histograms.iter().any(Option::is_some).then(Instant::now);
+                            for ant in 0..2 {
+                                if let Some(histogram) = &mut histograms[ant] {
+                                    let raw = &block.raw[ant][..bytes_read[ant]];
+                                    let valid = histogram
+                                        .plan
+                                        .histogram_samples(raw.len())
+                                        .min(counts[ant] as usize);
+                                    let ratio = fft[ant] / output_fft;
+                                    for (i, delay) in block.delays.iter().enumerate() {
+                                        let shift = if ant == 0 { delay.int1 } else { delay.int2 };
+                                        let raw_start = i as i128 * fft[ant] as i128
+                                            + block.offsets[ant]
+                                            - shift as i128;
+                                        let frame_start = sector
+                                            .integration
+                                            .frame_start_sample(frame + i, output_fft)
+                                            * ratio as u64;
+                                        let frame_samples = if i + 1 == nf {
+                                            last_samples * ratio
+                                        } else {
+                                            fft[ant]
+                                        };
+                                        histogram.add_frame(
+                                            raw,
+                                            valid,
+                                            raw_start,
+                                            frame_start,
+                                            frame_samples,
+                                        )?;
+                                    }
+                                    if si + 1 == sectors.len() && frame + nf == frames {
+                                        histogram.finish()?;
+                                    }
+                                }
+                            }
+                            block.histogram_s =
+                                hist_start.map_or(0.0, |t| t.elapsed().as_secs_f64());
                             producer_ready_frames.fetch_add(block.delays.len(), Ordering::Release);
+                            let waiting = Instant::now();
                             if ready_tx.send(Ok(block)).is_err() {
                                 return Ok(());
                             }
+                            queue_wait += waiting.elapsed();
                             produced.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -364,6 +560,7 @@ impl Pipeline {
             if let Err(e) = result {
                 let _ = ready_tx.send(Err(e.to_string()));
             }
+            queue_wait
         });
         Self {
             prefilled: VecDeque::new(),
@@ -419,13 +616,17 @@ impl Pipeline {
         let _ = self.recycle.as_ref().unwrap().send(block);
     }
 
-    pub fn finish(mut self) -> Result<(), DynError> {
+    /// Queue handoff and buffer waits overlap computation and output.
+    pub fn finish(mut self) -> Result<f64, DynError> {
         self.ready.take();
         self.recycle.take();
-        if self.handle.take().unwrap().join().is_err() {
-            return Err("input pipeline reader panicked".into());
-        }
-        Ok(())
+        let wait = self
+            .handle
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| "input pipeline reader panicked")?;
+        Ok(wait.as_secs_f64())
     }
 }
 
@@ -445,6 +646,47 @@ mod tests {
     use super::*;
     use crate::utils::{build_decode_plan, decode_block_into_with_plan};
     use crate::{decode_shifted_frame_from_chunk, DecodeWindowScratch};
+
+    #[test]
+    fn read_offsets_remain_wide_until_the_delay_is_applied() {
+        let base = i64::MAX as i128 + 3;
+        let delay = FrameDelayEntry {
+            int1: i64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(
+            read_window(&[delay], base, 32, 32, 64, 16, 0),
+            (0, 48, base)
+        );
+        assert_eq!(read_window(&[delay], base, 32, 32, 64, 16, 1), (0, 0, base));
+    }
+
+    #[test]
+    fn bit_histogram_splits_fft_windows_at_seconds_and_weights_valid_samples() {
+        let root = std::env::temp_dir().join(format!("fx-bit-hist-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("stats_bitihist.txt");
+        let shuffle: Vec<_> = (0..32).map(|i| i ^ 1).collect();
+        let plan = Arc::new(build_decode_plan(2, &shuffle, &[-1.5, -0.5, 0.5, 1.5]).unwrap());
+        let mut hist =
+            BitHistogram::create(path.clone(), plan, 8.0, (946_684_800, 250_000_000)).unwrap();
+        let raw = [0x00, 0xf5, 0x5f, 0xff];
+        // The second frame spans a one-second boundary. The first and last
+        // windows are clipped on different sides by the actual input length.
+        hist.add_frame(&raw, 12, -2, 0, 6).unwrap();
+        hist.add_frame(&raw, 12, 4, 6, 6).unwrap();
+        hist.add_frame(&raw, 12, 10, 12, 4).unwrap();
+        hist.finish().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            concat!(
+                "start_utc,00,01,10,11,std_00,std_01,std_10,std_11\n",
+                "2000/001 00:00:00.250000000,66.67,0.00,33.33,0.00,47.14,0.00,47.14,0.00\n",
+                "2000/001 00:00:01.250000000,0.00,0.00,33.33,66.67,0.00,0.00,47.14,47.14\n",
+            )
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn batched_reads_match_direct_with_overlap_bit_origins_and_eof() {
@@ -537,6 +779,7 @@ mod tests {
                         128,
                         None,
                         Arc::new(AtomicUsize::new(0)),
+                        [None, None],
                     );
                     let (frames, bytes) = p.prefill().unwrap();
                     assert_eq!(frames, (depth * 3).min(100));
@@ -631,13 +874,12 @@ mod tests {
                                     decode_shifted_frame_from_chunk(
                                         bytes,
                                         abs_start + start,
-                                        i,
-                                        fft,
+                                        i as i128 * fft as i128 + offset,
                                         bits,
                                         word,
                                         &plan,
                                         lsb,
-                                        d.int1 - offset,
+                                        d.int1,
                                         &mut actual,
                                         &mut scratch,
                                     )
@@ -709,6 +951,7 @@ mod tests {
                         128,
                         None,
                         Arc::new(AtomicUsize::new(0)),
+                        [None, None],
                     );
                     if consume {
                         p.prefill().unwrap();
@@ -749,6 +992,7 @@ mod tests {
                 128,
                 None,
                 Arc::new(AtomicUsize::new(0)),
+                [None, None],
             );
             assert!(p.recv().is_err());
             p.finish().unwrap();

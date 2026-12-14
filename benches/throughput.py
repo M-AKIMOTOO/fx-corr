@@ -3,7 +3,8 @@
 
 python3 benches/throughput.py --before /tmp/before --after target/release
 Each directory must contain yi-corr and yi-phasedarray. Runs alternate order,
-discard warm-up, report median wall/compute times, and compare RAW/.cor bytes.
+discard warm-up, report median wall/compute times, and compare RAW/.cor and
+bit histogram bytes on each run. Use --resources with GNU time on Linux.
 """
 import argparse
 import gzip
@@ -11,11 +12,20 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
 import time
 import zipfile
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
 
 
 def main():
@@ -26,6 +36,9 @@ def main():
     parser.add_argument("--cpu", type=int, nargs="+", default=[1, 4])
     parser.add_argument("--samples", type=int, default=2**25)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--pin", action="store_true", help="use the binaries' default CPU affinity")
+    parser.add_argument("--resources", action="store_true",
+                        help="report median peak RSS (KiB) and CPU utilization via GNU /usr/bin/time")
     args = parser.parse_args()
     binaries = [args.before.resolve(), args.after.resolve()]
     if args.samples <= 0 or args.samples % max(args.fft) or args.rounds < 1:
@@ -44,7 +57,8 @@ def main():
         for station in ["ANT1", "ANT2"]:
             (raw / f"{station}_2000001000000.raw").write_bytes(payload)
         del payload
-        print("fft cpu mode before_wall_s after_wall_s speedup before_compute_s after_compute_s products_equal", flush=True)
+        extra = " before_rss_kib after_rss_kib before_cpu_pct after_cpu_pct" if args.resources else ""
+        print("fft cpu mode before_wall_s after_wall_s speedup before_compute_s after_compute_s products_equal" + extra, flush=True)
         for n in args.fft:
             schedule = root / "schedule.xml"
             schedule.write_text(f'''<schedule>
@@ -62,20 +76,27 @@ def main():
 </schedule>''')
             for cpu in args.cpu:
                 for mode in ["corr", "phasedarray"]:
-                    wall, compute, products = [[], []], [[], []], [None, None]
+                    wall, compute = [[], []], [[], []]
+                    rss, usage = [[], []], [[], []]
+                    reference = None
                     for round_no in range(args.rounds + 1):
                         for variant in [round_no % 2, 1 - round_no % 2]:
                             out = root / f"out-{variant}"
-                            out.mkdir(exist_ok=True)
-                            for old in out.iterdir():
-                                old.unlink()
+                            if out.exists():
+                                shutil.rmtree(out)
+                            out.mkdir()
                             phased = mode == "phasedarray"
                             command = [str(binaries[variant] / ("yi-phasedarray" if phased else "yi-corr")),
                                        "--sc", str(schedule), "--raw", str(raw),
                                        "--output" if phased else "--cor", str(out),
-                                       "--cpu", str(cpu), "--no-affinity"]
+                                       "--cpu", str(cpu)]
+                            if not args.pin:
+                                command.append("--no-affinity")
                             if phased:
                                 command.extend(["--phased-name", "ARRAY"])
+                            if args.resources:
+                                stats = root / "resources.txt"
+                                command = ["/usr/bin/time", "-o", str(stats), "-f", "%M %U %S", *command]
                             begin = time.perf_counter()
                             result = subprocess.run(command, env=env, capture_output=True, text=True)
                             elapsed = time.perf_counter() - begin
@@ -93,16 +114,28 @@ def main():
                             match = re.search(r"Synth timing summary:.*?compute=([0-9.]+)s", details)
                             if round_no:
                                 wall[variant].append(elapsed)
+                                if args.resources:
+                                    peak, user, system = map(float, stats.read_text().split())
+                                    rss[variant].append(peak)
+                                    usage[variant].append(100 * (user + system) / elapsed)
                                 if match:
                                     compute[variant].append(float(match[1]))
-                            products[variant] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                                                 for p in out.iterdir() if p.suffix in [".raw", ".cor"]}
+                            products = {p.relative_to(out): digest(p)
+                                        for p in out.rglob("*")
+                                        if p.suffix in [".raw", ".cor"] or p.name.endswith("_bitihist.txt")}
+                            if not any(p.suffix in [".raw", ".cor"] for p in products):
+                                raise AssertionError(f"no products: {command}")
+                            if reference is None:
+                                reference = products
+                            if products != reference:
+                                raise AssertionError(f"products differ: fft={n} cpu={cpu} mode={mode} "
+                                                     f"round={round_no} variant={variant}")
                     before, after = map(statistics.median, wall)
                     c = [f"{statistics.median(v):.6f}" if v else "n/a" for v in compute]
-                    equal = bool(products[0]) and products[0] == products[1]
-                    print(f"{n} {cpu} {mode} {before:.6f} {after:.6f} {before / after:.2f} {c[0]} {c[1]} {equal}", flush=True)
-                    if not equal:
-                        raise AssertionError(f"products differ: fft={n} cpu={cpu} mode={mode}")
+                    metrics = ""
+                    if args.resources:
+                        metrics = "".join(f" {statistics.median(v):.0f}" for v in [*rss, *usage])
+                    print(f"{n} {cpu} {mode} {before:.6f} {after:.6f} {before / after:.2f} {c[0]} {c[1]} True{metrics}", flush=True)
 
 
 if __name__ == "__main__":

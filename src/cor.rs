@@ -76,7 +76,37 @@ fn write_fixed_ascii(buf: &mut [u8], offset: usize, len: usize, value: &str) {
     dst[..n].copy_from_slice(&src[..n]);
 }
 
-fn split_sec_nsec(unix_sec: i64, extra_sec: f64) -> Result<(u32, u32), DynError> {
+#[cfg(target_endian = "little")]
+fn write_spectrum(writer: &mut impl Write, spectrum: &[Complex<f32>]) -> std::io::Result<()> {
+    const _: () = {
+        assert!(std::mem::size_of::<Complex<f32>>() == 8);
+        assert!(std::mem::offset_of!(Complex<f32>, re) == 0);
+        assert!(std::mem::offset_of!(Complex<f32>, im) == 4);
+    };
+    // SAFETY: Complex<f32> is two initialized f32 fields without padding, as
+    // verified above. Their native bytes already match the little-endian file
+    // format. The byte slice borrows the same allocation for this write.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(spectrum.as_ptr().cast(), std::mem::size_of_val(spectrum))
+    };
+    writer.write_all(bytes)
+}
+
+#[cfg(target_endian = "big")]
+fn write_spectrum(writer: &mut impl Write, spectrum: &[Complex<f32>]) -> std::io::Result<()> {
+    let mut encoded = [0u8; 8192];
+    for bins in spectrum.chunks(encoded.len() / 8) {
+        let bytes = &mut encoded[..bins.len() * 8];
+        for (dst, bin) in bytes.chunks_exact_mut(8).zip(bins) {
+            dst[..4].copy_from_slice(&bin.re.to_le_bytes());
+            dst[4..].copy_from_slice(&bin.im.to_le_bytes());
+        }
+        writer.write_all(bytes)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn split_sec_nsec(unix_sec: i64, extra_sec: f64) -> Result<(u32, u32), DynError> {
     if !extra_sec.is_finite() {
         return Err("non-finite sector time offset".into());
     }
@@ -198,10 +228,7 @@ impl CorWriter {
             effective_integ_time_s as f32,
         );
         self.writer.write_all(&sector_header)?;
-        for z in spectrum {
-            self.writer.write_all(&z.re.to_le_bytes())?;
-            self.writer.write_all(&z.im.to_le_bytes())?;
-        }
+        write_spectrum(&mut self.writer, spectrum)?;
         self.sectors_written += 1;
         Ok(())
     }

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::pulsar::PulsarConfig;
 use crate::utils::DynError;
@@ -75,10 +76,10 @@ pub struct IFileData {
     pub ant2_station_key: Option<String>,
     pub ant1_ecef_m: Option<[f64; 3]>,
     pub ant2_ecef_m: Option<[f64; 3]>,
-    pub process_epochs: Vec<String>,
+    pub process_epochs: Arc<[String]>,
     pub process_skip_sec: Option<f64>,
     pub process_length_sec: Option<f64>,
-    pub processes: Vec<ProcessEntry>,
+    pub processes: Arc<[ProcessEntry]>,
     pub model_time_offset_s: Option<f64>,
     pub dut1_s: Option<f64>,
     pub tt_utc_s: Option<f64>,
@@ -477,7 +478,8 @@ fn parse_ifile_kv(path: &PathBuf) -> Result<IFileData, DynError> {
                 .get("ant2key")
                 .or_else(|| params.get("station2key"))
                 .cloned(),
-        }],
+        }]
+        .into(),
         model_time_offset_s: parse_optional_f64(
             &params,
             &["modeltimeoffset", "model_time_offset", "model-time-offset"],

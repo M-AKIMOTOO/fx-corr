@@ -1,21 +1,94 @@
 use std::sync::Arc;
 
-use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
-use rustfft::{num_complex::Complex, Fft, FftPlanner};
+use realfft::{ComplexToReal, RealToComplex};
+use rustfft::{num_complex::Complex, Fft};
 use std::error::Error;
+
+use crate::band_fft::{BandFft, BandFftPlan, FftSpectrum};
 
 pub type DynError = Box<dyn Error + Send + Sync>;
 
-pub struct FftHelper {
-    len: usize,
-    pub forward_r2c: Arc<dyn RealToComplex<f32>>,
-    pub inverse_c2r: Arc<dyn ComplexToReal<f32>>,
-    pub inverse_c2c: Arc<dyn Fft<f32>>,
+pub enum VoltageFftPlan {
+    Real(Arc<dyn RealToComplex<f32>>),
+    Complex(Arc<dyn Fft<f32>>),
+    Band(Arc<BandFftPlan>),
 }
 
-pub struct FftScratch {
-    forward_r2c: Vec<Complex<f32>>,
-    inverse_c2r: Vec<Complex<f32>>,
+impl VoltageFftPlan {
+    pub fn input_buffer_len(&self) -> usize {
+        match self {
+            Self::Real(plan) => plan.len(),
+            Self::Complex(plan) => plan.len(),
+            Self::Band(_) => 0,
+        }
+    }
+}
+
+pub enum VoltageFft {
+    Real {
+        plan: Arc<dyn RealToComplex<f32>>,
+        spectrum: Vec<Complex<f32>>,
+        scratch: Vec<Complex<f32>>,
+    },
+    Complex(FringeFft),
+    Band(BandFft),
+}
+
+impl VoltageFft {
+    pub fn new(plan: &VoltageFftPlan) -> Self {
+        match plan {
+            VoltageFftPlan::Real(plan) => Self::Real {
+                plan: Arc::clone(plan),
+                spectrum: plan.make_output_vec(),
+                scratch: plan.make_scratch_vec(),
+            },
+            VoltageFftPlan::Complex(plan) => Self::Complex(FringeFft::new(Arc::clone(plan))),
+            VoltageFftPlan::Band(plan) => Self::Band(BandFft::new(Arc::clone(plan))),
+        }
+    }
+
+    pub fn load(
+        &mut self,
+        input: &mut [f32],
+        valid: usize,
+        mut decode: impl FnMut(usize, &mut [f32]) -> Result<(), DynError>,
+    ) -> Result<(), DynError> {
+        match self {
+            Self::Band(fft) => fft.load(valid, decode),
+            _ => decode(0, &mut input[..valid]),
+        }
+    }
+
+    pub fn forward(
+        &mut self,
+        input: &mut [f32],
+        valid: usize,
+        midpoint: Complex<f32>,
+        cycles_per_sample: f64,
+    ) -> Result<FftSpectrum<'_>, DynError> {
+        match self {
+            Self::Real {
+                plan,
+                spectrum,
+                scratch,
+            } => {
+                input[valid..].fill(0.0);
+                plan.process_with_scratch(input, spectrum, scratch)?;
+                Ok(FftSpectrum::full(spectrum))
+            }
+            Self::Complex(fft) => Ok(FftSpectrum::full(fft.forward(
+                &input[..valid],
+                midpoint,
+                cycles_per_sample,
+            ))),
+            Self::Band(fft) => Ok(fft.forward_loaded(valid, midpoint, cycles_per_sample)),
+        }
+    }
+}
+
+pub enum BeamInversePlan {
+    Real(Arc<dyn ComplexToReal<f32>>),
+    Complex(Arc<dyn Fft<f32>>),
 }
 
 /// Reconstruct a real recording on the selected station's native LO grid.
@@ -23,67 +96,59 @@ pub struct FftScratch {
 /// final oscillator has been applied to the analytic voltage.
 pub struct BeamInverse {
     pub spectrum: Vec<Complex<f32>>,
-    samples: Vec<f32>,
-    complex_scratch: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
 }
 
 impl BeamInverse {
-    pub fn new(fft: &FftHelper, fractional_lo: bool) -> Self {
-        Self {
-            spectrum: vec![
-                Complex::default();
-                if fractional_lo {
-                    fft.len
-                } else {
-                    fft.len / 2 + 1
-                }
-            ],
-            samples: vec![0.0; fft.len],
-            complex_scratch: vec![
-                Complex::default();
-                if fractional_lo {
-                    fft.inverse_c2c.get_inplace_scratch_len()
-                } else {
-                    0
-                }
-            ],
-        }
+    pub fn new(plan: &BeamInversePlan) -> Self {
+        let (spectrum, scratch) = match plan {
+            BeamInversePlan::Real(plan) => (plan.make_input_vec(), plan.make_scratch_vec()),
+            BeamInversePlan::Complex(plan) => (
+                vec![Complex::default(); plan.len()],
+                vec![Complex::default(); plan.get_inplace_scratch_len()],
+            ),
+        };
+        Self { spectrum, scratch }
     }
 
     pub fn pack(
         &mut self,
-        fft: &FftHelper,
-        scratch: &mut FftScratch,
+        plan: &BeamInversePlan,
+        samples: &mut [f32],
         native_mixer: &[Complex<f32>],
         midpoint: Complex<f32>,
         lsb: bool,
         quantizer: &QuantizePlan,
         bytes: &mut [u8],
     ) -> Result<(), DynError> {
-        if native_mixer.is_empty() {
-            self.spectrum[0].im = 0.0;
-            if fft.len % 2 == 0 {
-                self.spectrum[fft.len / 2].im = 0.0;
+        match plan {
+            BeamInversePlan::Real(plan) => {
+                let len = plan.len();
+                self.spectrum[0].im = 0.0;
+                if len % 2 == 0 {
+                    self.spectrum[len / 2].im = 0.0;
+                }
+                plan.process_with_scratch(&mut self.spectrum, samples, &mut self.scratch)?;
+                let scale = 1.0_f32 / len as f32;
+                for sample in samples.iter_mut() {
+                    *sample *= scale;
+                }
             }
-            fft.inverse_c2r_process_with_scratch(&mut self.spectrum, &mut self.samples, scratch)?;
-        } else {
-            fft.inverse_c2c
-                .process_with_scratch(&mut self.spectrum, &mut self.complex_scratch);
-            for ((sample, voltage), &osc) in self
-                .samples
-                .iter_mut()
-                .zip(&self.spectrum)
-                .zip(native_mixer)
-            {
-                *sample = (*voltage * (midpoint.conj() * osc)).re;
+            BeamInversePlan::Complex(plan) => {
+                plan.process_with_scratch(&mut self.spectrum, &mut self.scratch);
+                for ((sample, voltage), &osc) in
+                    samples.iter_mut().zip(&self.spectrum).zip(native_mixer)
+                {
+                    *sample = (*voltage * (midpoint.conj() * osc)).re;
+                }
             }
         }
         if lsb {
-            for sample in self.samples.iter_mut().skip(1).step_by(2) {
+            for sample in samples.iter_mut().skip(1).step_by(2) {
                 *sample = -*sample;
             }
         }
-        quantizer.quantise_into(&self.samples, bytes)
+        quantizer.quantise_into(samples, bytes)
     }
 }
 
@@ -92,14 +157,44 @@ impl BeamInverse {
 pub struct FringeFft {
     plan: Arc<dyn Fft<f32>>,
     voltage: Vec<Complex<f32>>,
+    spectrum: Option<Vec<Complex<f32>>>,
     scratch: Vec<Complex<f32>>,
+}
+
+pub(crate) const FRINGE_LANES: usize = 4;
+
+pub(crate) fn fringe_ramp_lanes(
+    midpoint: Complex<f64>,
+    angle: f64,
+    center: f64,
+) -> ([Complex<f64>; FRINGE_LANES], Complex<f64>) {
+    // Independent phase values avoid one recurrence across adjacent samples.
+    let phases = std::array::from_fn(|lane| {
+        midpoint * Complex::from_polar(1.0, (lane as f64 - center) * angle)
+    });
+    let step = Complex::from_polar(1.0, FRINGE_LANES as f64 * angle);
+    (phases, step)
 }
 
 impl FringeFft {
     pub fn new(plan: Arc<dyn Fft<f32>>) -> Self {
+        let len = plan.len();
+        let inplace_scratch = plan.get_inplace_scratch_len();
+        let outofplace_scratch = plan.get_outofplace_scratch_len();
+        // Keep the result in its own buffer when the usual in-place
+        // transform would already reserve at least a full buffer of scratch.
+        let separate_output = len <= inplace_scratch.saturating_sub(outofplace_scratch);
         Self {
-            voltage: vec![Complex::default(); plan.len()],
-            scratch: vec![Complex::default(); plan.get_inplace_scratch_len()],
+            voltage: vec![Complex::default(); len],
+            spectrum: separate_output.then(|| vec![Complex::default(); len]),
+            scratch: vec![
+                Complex::default();
+                if separate_output {
+                    outofplace_scratch
+                } else {
+                    inplace_scratch
+                }
+            ],
             plan,
         }
     }
@@ -117,18 +212,12 @@ impl FringeFft {
                 *z = midpoint * sample;
             }
         } else {
-            const LANES: usize = 4;
             let angle = std::f64::consts::TAU * cycles_per_sample;
             let center = 0.5 * samples.len() as f64;
             let midpoint = Complex::new(midpoint.re as f64, midpoint.im as f64);
-            // Advance four independent phase values so consecutive samples
-            // do not depend on a single chain of complex multiplies.
-            let mut phases: [_; LANES] = std::array::from_fn(|lane| {
-                midpoint * Complex::from_polar(1.0, (lane as f64 - center) * angle)
-            });
-            let step = Complex::from_polar(1.0, LANES as f64 * angle);
-            let mut output = voltage.chunks_exact_mut(LANES);
-            let mut input = samples.chunks_exact(LANES);
+            let (mut phases, step) = fringe_ramp_lanes(midpoint, angle, center);
+            let mut output = voltage.chunks_exact_mut(FRINGE_LANES);
+            let mut input = samples.chunks_exact(FRINGE_LANES);
             for (output, input) in output.by_ref().zip(input.by_ref()) {
                 for ((z, &sample), phase) in output.iter_mut().zip(input).zip(&mut phases) {
                     *z = Complex::new(phase.re as f32 * sample, phase.im as f32 * sample);
@@ -144,77 +233,18 @@ impl FringeFft {
                 *z = Complex::new(phase.re as f32 * sample, phase.im as f32 * sample);
             }
         }
-        self.plan
-            .process_with_scratch(&mut self.voltage, &mut self.scratch);
-        &self.voltage
-    }
-}
-
-impl FftHelper {
-    pub fn new(len: usize) -> Self {
-        let mut planner_c2c = FftPlanner::new();
-        let mut planner_r2c = RealFftPlanner::new();
-        let forward_r2c = planner_r2c.plan_fft_forward(len);
-        let inverse_c2r = planner_r2c.plan_fft_inverse(len);
-        let inverse_c2c = planner_c2c.plan_fft_inverse(len);
-        Self {
-            len,
-            forward_r2c,
-            inverse_c2r,
-            inverse_c2c,
+        if let Some(spectrum) = self.spectrum.as_mut() {
+            self.plan.process_outofplace_with_scratch(
+                &mut self.voltage,
+                spectrum,
+                &mut self.scratch,
+            );
+            spectrum
+        } else {
+            self.plan
+                .process_with_scratch(&mut self.voltage, &mut self.scratch);
+            &self.voltage
         }
-    }
-    pub fn inverse_c2c(&self, spectrum: &mut [Complex<f32>]) -> Result<(), DynError> {
-        if spectrum.len() != self.len {
-            return Err("Spectrum length mismatch".into());
-        }
-        self.inverse_c2c.process(spectrum);
-        let scale = 1.0_f32 / self.len as f32;
-        for value in spectrum.iter_mut() {
-            *value *= scale;
-        }
-        Ok(())
-    }
-    pub fn make_forward_scratch(&self) -> FftScratch {
-        FftScratch {
-            forward_r2c: self.forward_r2c.make_scratch_vec(),
-            inverse_c2r: Vec::new(),
-        }
-    }
-    pub fn make_scratch(&self) -> FftScratch {
-        let mut scratch = self.make_forward_scratch();
-        scratch.inverse_c2r = self.inverse_c2r.make_scratch_vec();
-        scratch
-    }
-    pub fn forward_r2c_process_with_scratch(
-        &self,
-        input: &mut [f32],
-        output: &mut [Complex<f32>],
-        scratch: &mut FftScratch,
-    ) -> Result<(), DynError> {
-        if input.len() != self.len || output.len() != self.len / 2 + 1 {
-            return Err("Length mismatch".into());
-        }
-        self.forward_r2c
-            .process_with_scratch(input, output, &mut scratch.forward_r2c)?;
-        Ok(())
-    }
-    pub fn inverse_c2r_process_with_scratch(
-        &self,
-        spectrum: &mut [Complex<f32>],
-        output: &mut [f32],
-        scratch: &mut FftScratch,
-    ) -> Result<(), DynError> {
-        if spectrum.len() != self.len / 2 + 1 || output.len() != self.len {
-            return Err("Length mismatch".into());
-        }
-        self.inverse_c2r
-            .process_with_scratch(spectrum, output, &mut scratch.inverse_c2r)?;
-        let scale = 1.0_f32 / self.len as f32;
-        for value in output.iter_mut() {
-            *value *= scale;
-        }
-        Ok(())
     }
 }
 
@@ -231,6 +261,8 @@ pub struct DecodePlan {
 struct Packed2Bytes {
     source_bytes: [usize; 4],
     tables: [[[f32; 4]; 256]; 3],
+    histogram: [u64; 256],
+    swapped_pairs: Option<bool>,
 }
 
 impl Packed2Bytes {
@@ -245,9 +277,18 @@ impl Packed2Bytes {
                 }
             }
         }
+        // A permutation of intact sample pairs preserves their histogram.
+        // Reversing every pair merely exchanges the counts for 01 and 10.
+        let swapped = shifts[0] & 1;
+        let intact = shifts
+            .chunks_exact(2)
+            .all(|p| p[0] & 1 == swapped && p[1] == (p[0] ^ 1))
+            && shifts.iter().fold(0u32, |mask, &bit| mask | (1 << bit)) == u32::MAX;
         let mut plan = Box::new(Self {
             source_bytes,
             tables: [[[0.0; 4]; 256]; 3],
+            histogram: [0; 256],
+            swapped_pairs: intact.then_some(swapped != 0),
         });
         for byte in 0..256 {
             for sample in 0..4 {
@@ -257,9 +298,47 @@ impl Packed2Bytes {
                 plan.tables[0][byte][sample] = value;
                 plan.tables[1][byte][sample] = if sample % 2 == 1 { -value } else { value };
                 plan.tables[2][byte][sample] = if sample % 2 == 0 { -value } else { value };
+                plan.histogram[byte] += 1_u64 << (16 * code);
             }
         }
         Some(plan)
+    }
+
+    fn count_words(&self, raw: &[u8], counts: &mut [u64]) {
+        let mut rest = raw;
+        if let Some(swapped) = self.swapped_pairs {
+            let words = raw.chunks_exact(8);
+            rest = words.remainder();
+            let mut low = 0u64;
+            let mut high = 0u64;
+            let mut both = 0u64;
+            for word in words {
+                let bits = u64::from_le_bytes(word.try_into().unwrap());
+                let a = bits & 0x5555_5555_5555_5555;
+                let b = (bits >> 1) & 0x5555_5555_5555_5555;
+                low += a.count_ones() as u64;
+                high += b.count_ones() as u64;
+                both += (a & b).count_ones() as u64;
+            }
+            if swapped {
+                std::mem::swap(&mut low, &mut high);
+            }
+            counts[0] += (raw.len() - rest.len()) as u64 * 4 - low - (high - both);
+            counts[1] += low - both;
+            counts[2] += high - both;
+            counts[3] += both;
+        }
+        // Handle a trailing word and arbitrary intra-byte permutations.
+        // At most four hits per byte fit in each 16-bit field.
+        for batch in rest.chunks(16_383) {
+            let packed = batch
+                .iter()
+                .map(|&b| self.histogram[b as usize])
+                .sum::<u64>();
+            for (code, count) in counts.iter_mut().enumerate() {
+                *count += (packed >> (16 * code)) & 0xffff;
+            }
+        }
     }
 
     fn decode(
@@ -369,6 +448,63 @@ pub fn build_decode_plan(
         levels_f32,
         packed2_bytes,
     })
+}
+
+impl DecodePlan {
+    pub(crate) fn histogram_bits(&self) -> usize {
+        self.bits
+    }
+
+    pub(crate) fn histogram_samples(&self, bytes: usize) -> usize {
+        // An incomplete shuffled word can draw bits from padding.
+        let bytes = if self.shuffle_kind == ShuffleKind::Identity {
+            bytes
+        } else {
+            bytes / 4 * 4
+        };
+        bytes * 8 / self.bits
+    }
+
+    pub(crate) fn count_codes(&self, raw: &[u8], start: usize, end: usize, counts: &mut [u64]) {
+        if start >= end {
+            return;
+        }
+        if let Some(table) = &self.packed2_bytes {
+            let first_word = start.div_ceil(16) * 16;
+            let end_word = end / 16 * 16;
+            if first_word < end_word {
+                self.count_code_range(raw, start, first_word, counts);
+                table.count_words(&raw[first_word / 4..end_word / 4], counts);
+                self.count_code_range(raw, end_word, end, counts);
+                return;
+            }
+        }
+        self.count_code_range(raw, start, end, counts);
+    }
+
+    fn count_code_range(&self, raw: &[u8], start: usize, end: usize, counts: &mut [u64]) {
+        if start >= end {
+            return;
+        }
+        let first_bit = start * self.bits;
+        let mut words = raw[first_bit / 32 * 4..].chunks(4).map(|bytes| {
+            let mut word = [0; 4];
+            word[..bytes.len()].copy_from_slice(bytes);
+            u64::from(apply_shuffle_word(u32::from_le_bytes(word), self))
+        });
+        let mut packed = words.next().unwrap() >> (first_bit % 32);
+        let mut packed_bits = 32 - first_bit % 32;
+        let mask = (1_u64 << self.bits) - 1;
+        for _ in start..end {
+            if packed_bits < self.bits {
+                packed |= words.next().unwrap() << packed_bits;
+                packed_bits += 32;
+            }
+            counts[(packed & mask) as usize] += 1;
+            packed >>= self.bits;
+            packed_bits -= self.bits;
+        }
+    }
 }
 
 pub fn decode_block_into_with_plan(
@@ -580,9 +716,20 @@ impl QuantizePlan {
         }
         if self.bits == 2 && self.levels.len() == 4 {
             let levels: &[f32; 4] = self.levels.as_slice().try_into().unwrap();
-            for (frame, word_out) in samples.chunks(16).zip(output.chunks_exact_mut(4)) {
+            // Fixed-width groups let LLVM compare independent samples in SIMD
+            // while retaining the exact f32 error and tie-breaking rules.
+            let mut frames = samples.chunks_exact(16);
+            let mut words = output.chunks_exact_mut(4);
+            for (frame, word_out) in frames.by_ref().zip(words.by_ref()) {
                 let mut word = 0u32;
-                for (sample, &value) in frame.iter().enumerate() {
+                for sample in 0..16 {
+                    word |= (Self::nearest_code(frame[sample], levels) as u32) << (sample * 2);
+                }
+                word_out.copy_from_slice(&self.shuffle_word(word));
+            }
+            if let Some(word_out) = words.next() {
+                let mut word = 0u32;
+                for (sample, &value) in frames.remainder().iter().enumerate() {
                     word |= (Self::nearest_code(value, levels) as u32) << (sample * 2);
                 }
                 word_out.copy_from_slice(&self.shuffle_word(word));
@@ -665,6 +812,27 @@ pub fn quantise_frame(
 #[cfg(test)]
 mod decode_tests {
     use super::*;
+
+    #[test]
+    fn packed_histograms_match_scalar_for_shuffles_edges_and_long_runs() {
+        let mut raw: Vec<_> = (0..20000).map(|i| (i * 53 + i / 7) as u8).collect();
+        raw.extend([0xff; 20000]);
+        for shuffle in [
+            (0..32).collect::<Vec<_>>(),
+            (0..32).rev().collect(),
+            (0..32).map(|i| i ^ 24).collect(),
+            (0..32).map(|i| (i & !7) + (i * 3 % 8)).collect(),
+        ] {
+            let plan = build_decode_plan(2, &shuffle, &[-1.5, -0.5, 0.5, 1.5]).unwrap();
+            for (start, end) in [(0, 16), (0, 48), (3, 105), (1, 159999), (80000, 160000)] {
+                let mut actual = [7; 4];
+                let mut reference = actual;
+                plan.count_codes(&raw, start, end, &mut actual);
+                plan.count_code_range(&raw, start, end, &mut reference);
+                assert_eq!(actual, reference);
+            }
+        }
+    }
 
     #[test]
     fn planned_quantization_matches_scalar_at_boundaries_and_word_tails() {

@@ -224,7 +224,7 @@ fn native_1024_and_32_msps_correlate_only_the_contained_16_mhz() {
                 "--cor",
                 out.to_str().unwrap(),
                 "--cpu",
-                "1",
+                if mode == "short-chunks" { "4" } else { "1" },
                 "--no-affinity",
             ])
             .env("YI_EOP_MODE", "none");
