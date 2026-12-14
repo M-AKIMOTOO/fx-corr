@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Instant;
@@ -57,6 +57,7 @@ pub(crate) struct Block {
     pub delays: Vec<FrameDelayEntry>,
     pub delay_s: f64,
     pub read_s: f64,
+    pub overlap_s: f64,
     pub histogram_s: f64,
 }
 
@@ -71,6 +72,7 @@ impl Block {
             delays: Vec::new(),
             delay_s: 0.0,
             read_s: 0.0,
+            overlap_s: 0.0,
             histogram_s: 0.0,
         }
     }
@@ -351,7 +353,144 @@ pub fn prefill_chunk_count(sectors: &[usize], chunk: usize, mut frames: usize) -
     count
 }
 
+// Plan N+1 while reading N, then count codes in N while N+1 is in flight.
+// Ownership of each buffer moves through both stages without copying RAW data.
+struct ReadRequest {
+    block: Block,
+    counts: [u64; 2],
+    bytes_read: [usize; 2],
+}
+
+impl ReadRequest {
+    #[allow(clippy::too_many_arguments)]
+    fn plan(
+        mut block: Block,
+        si: usize,
+        sector: &Sector,
+        frame: usize,
+        chunk_frames: usize,
+        cfg: &DelayEvalConfig,
+        fft: [usize; 2],
+        bits: [usize; 2],
+    ) -> Self {
+        let output_fft = fft[0].min(fft[1]);
+        let frames = sector.integration.frame_count(output_fft);
+        let nf = chunk_frames.min(frames - frame);
+        let last_samples = sector.integration.frame_samples(frame + nf - 1, output_fft);
+        block.sector = si;
+        block.frame = frame;
+        block.overlap_s = 0.0;
+        let t = Instant::now();
+        block.delays.clear();
+        block.delays.extend((0..nf).map(|i| {
+            compute_frame_delay_entry(
+                sector.integration.frame_midpoint(frame + i, output_fft),
+                cfg,
+                sector.d_seek,
+            )
+        }));
+        let mut counts = [0; 2];
+        for ant in 0..2 {
+            let (start, count, offset) = read_window(
+                &block.delays,
+                sector.origins[ant] + frame as i128 * fft[ant] as i128,
+                fft[ant],
+                last_samples * (fft[ant] / output_fft),
+                sector.samples[ant],
+                32 / bits[ant] as u64,
+                ant,
+            );
+            block.starts[ant] = sector.starts[ant] + start;
+            block.offsets[ant] = offset;
+            counts[ant] = count;
+        }
+        block.delay_s = t.elapsed().as_secs_f64();
+        Self {
+            block,
+            counts,
+            bytes_read: [0; 2],
+        }
+    }
+
+    fn finish(
+        mut self,
+        sectors: &[Sector],
+        fft: [usize; 2],
+        histograms: &mut [Option<BitHistogram>; 2],
+    ) -> Result<Block, DynError> {
+        let block = &mut self.block;
+        let si = block.sector;
+        let sector = &sectors[si];
+        let output_fft = fft[0].min(fft[1]);
+        let frames = sector.integration.frame_count(output_fft);
+        let frame = block.frame;
+        let nf = block.delays.len();
+        let last_samples = sector.integration.frame_samples(frame + nf - 1, output_fft);
+        let counts = self.counts;
+        let bytes_read = self.bytes_read;
+        let hist_start = histograms.iter().any(Option::is_some).then(Instant::now);
+        for ant in 0..2 {
+            if let Some(histogram) = &mut histograms[ant] {
+                let raw = &block.raw[ant][..bytes_read[ant]];
+                let valid = histogram
+                    .plan
+                    .histogram_samples(raw.len())
+                    .min(counts[ant] as usize);
+                let ratio = fft[ant] / output_fft;
+                for (i, delay) in block.delays.iter().enumerate() {
+                    let shift = if ant == 0 { delay.int1 } else { delay.int2 };
+                    let raw_start =
+                        i as i128 * fft[ant] as i128 + block.offsets[ant] - shift as i128;
+                    let frame_start =
+                        sector.integration.frame_start_sample(frame + i, output_fft) * ratio as u64;
+                    let frame_samples = if i + 1 == nf {
+                        last_samples * ratio
+                    } else {
+                        fft[ant]
+                    };
+                    histogram.add_frame(raw, valid, raw_start, frame_start, frame_samples)?;
+                }
+                if si + 1 == sectors.len() && frame + nf == frames {
+                    histogram.finish()?;
+                }
+            }
+        }
+        block.histogram_s = hist_start.map_or(0.0, |t| t.elapsed().as_secs_f64());
+        Ok(self.block)
+    }
+}
+
+// The caller stays on the I/O CPU. Only finite preparation work enters
+// the compute pool; the pool never has to wait on a file read.
+fn overlap_read<T: Send>(
+    request: &mut ReadRequest,
+    read: impl FnOnce(&mut ReadRequest) -> Result<(), DynError>,
+    prepare: impl FnOnce() -> Result<T, DynError> + Send,
+) -> Result<T, DynError> {
+    let mut prepared = None;
+    let (result, start, end) = rayon::in_place_scope(|scope| {
+        scope.spawn(|_| {
+            let start = Instant::now();
+            let output = prepare();
+            prepared = Some((output, start, Instant::now()));
+        });
+        let start = Instant::now();
+        let result = read(request);
+        (result, start, Instant::now())
+    });
+    let (output, prep_start, prep_end) = prepared.unwrap();
+    request.block.overlap_s = end
+        .min(prep_end)
+        .saturating_duration_since(start.max(prep_start))
+        .as_secs_f64()
+        .min(request.block.read_s);
+    let output = output?;
+    result?;
+    Ok(output)
+}
+
 pub(crate) struct Pipeline {
+    share_preparation: Arc<AtomicBool>,
     prefilled: VecDeque<Block>,
     depth: usize,
     ready_frames: Arc<AtomicUsize>,
@@ -373,12 +512,15 @@ impl Pipeline {
         concurrent: bool,
         read_batch_bytes: usize,
         core: Option<core_affinity::CoreId>,
+        initial_parallel_prep: bool,
         produced: Arc<AtomicUsize>,
         mut histograms: [Option<BitHistogram>; 2],
     ) -> Self {
         let (ready_tx, ready) = mpsc::sync_channel(depth);
         let ready_frames = Arc::new(AtomicUsize::new(0));
         let producer_ready_frames = Arc::clone(&ready_frames);
+        let share_preparation = Arc::new(AtomicBool::new(initial_parallel_prep));
+        let parallel_prep = Arc::clone(&share_preparation);
         // Fixed number of owned slots: queued, in computation, in the reader.
         let (recycle, free) = mpsc::sync_channel(depth + 2);
         for _ in 0..depth + 2 {
@@ -419,140 +561,158 @@ impl Pipeline {
                     }
                     let mut batch1 = ReadBatch::new(read_batch_bytes);
                     let mut batch2 = ReadBatch::new(read_batch_bytes);
+                    let read_sectors = &sectors;
+                    let mut read = move |request: &mut ReadRequest| -> Result<(), DynError> {
+                        let block = &mut request.block;
+                        let sector = &read_sectors[block.sector];
+                        let counts = request.counts;
+                        let read_start = Instant::now();
+                        // Submit both hints before blocking on either antenna.
+                        // Advisory handles never seek or consume input.
+                        for ant in 0..2 {
+                            if read_batch_bytes != 0 {
+                                continue;
+                            }
+                            let end = sector.starts[ant].saturating_add(sector.samples[ant]);
+                            advise_window(
+                                &advice_files[ant],
+                                readahead_range(block.starts[ant], counts[ant], end, bits[ant]),
+                            );
+                        }
+                        if concurrent {
+                            request_tx.send((
+                                std::mem::take(&mut block.raw[1]),
+                                block.starts[1],
+                                counts[1],
+                                sector.starts[1].saturating_add(sector.samples[1]),
+                            ))?;
+                        }
+                        // Always collect the concurrent result before returning an error,
+                        // so the worker cannot remain blocked on its rendezvous send.
+                        let first = batch1.read(
+                            &mut r1,
+                            &mut block.raw[0],
+                            block.starts[0],
+                            counts[0],
+                            sector.starts[0].saturating_add(sector.samples[0]),
+                            bits[0],
+                        );
+                        let second = if concurrent {
+                            reply_rx.recv()?.map(|(buf, bytes_read)| {
+                                block.raw[1] = buf;
+                                bytes_read
+                            })
+                        } else {
+                            batch2.read(
+                                serial_r2.as_mut().unwrap(),
+                                &mut block.raw[1],
+                                block.starts[1],
+                                counts[1],
+                                sector.starts[1].saturating_add(sector.samples[1]),
+                                bits[1],
+                            )
+                        };
+                        request.bytes_read = [first?, second?];
+                        block.read_s = read_start.elapsed().as_secs_f64();
+                        Ok(())
+                    };
+
+                    let mut publish = |request: ReadRequest,
+                                       wait: &mut std::time::Duration|
+                     -> Result<bool, DynError> {
+                        let block = request.finish(&sectors, fft, &mut histograms)?;
+                        producer_ready_frames.fetch_add(block.delays.len(), Ordering::Release);
+                        let waiting = Instant::now();
+                        if ready_tx.send(Ok(block)).is_err() {
+                            return Ok(false);
+                        }
+                        *wait += waiting.elapsed();
+                        produced.fetch_add(1, Ordering::Relaxed);
+                        Ok(true)
+                    };
                     let output_fft = fft[0].min(fft[1]);
+                    let mut current: Option<ReadRequest> = None;
+                    let mut previous = None;
                     for (si, sector) in sectors.iter().enumerate() {
                         let frames = sector.integration.frame_count(output_fft);
                         for frame in (0..frames).step_by(chunk_frames) {
                             let waiting = Instant::now();
-                            let Ok(mut block) = free.recv() else {
+                            let Ok(block) = free.recv() else {
                                 return Ok(());
                             };
                             queue_wait += waiting.elapsed();
-                            let nf = chunk_frames.min(frames - frame);
-                            let last_samples =
-                                sector.integration.frame_samples(frame + nf - 1, output_fft);
-                            block.sector = si;
-                            block.frame = frame;
-                            let t = Instant::now();
-                            block.delays.clear();
-                            block.delays.extend((0..nf).map(|i| {
-                                compute_frame_delay_entry(
-                                    sector.integration.frame_midpoint(frame + i, output_fft),
+                            let plan = || {
+                                ReadRequest::plan(
+                                    block,
+                                    si,
+                                    sector,
+                                    frame,
+                                    chunk_frames,
                                     &cfg,
-                                    sector.d_seek,
-                                )
-                            }));
-                            block.delay_s = t.elapsed().as_secs_f64();
-                            let mut counts = [0; 2];
-                            for ant in 0..2 {
-                                let (start, count, offset) = read_window(
-                                    &block.delays,
-                                    sector.origins[ant] + frame as i128 * fft[ant] as i128,
-                                    fft[ant],
-                                    last_samples * (fft[ant] / output_fft),
-                                    sector.samples[ant],
-                                    32 / bits[ant] as u64,
-                                    ant,
-                                );
-                                block.starts[ant] = sector.starts[ant] + start;
-                                block.offsets[ant] = offset;
-                                counts[ant] = count;
-                            }
-                            let read_start = Instant::now();
-                            // Submit both hints before blocking on either antenna.
-                            // Advisory handles never seek or consume input.
-                            for ant in 0..2 {
-                                if read_batch_bytes != 0 {
-                                    continue;
-                                }
-                                let end = sector.starts[ant].saturating_add(sector.samples[ant]);
-                                advise_window(
-                                    &advice_files[ant],
-                                    readahead_range(block.starts[ant], counts[ant], end, bits[ant]),
-                                );
-                            }
-                            if concurrent {
-                                request_tx.send((
-                                    std::mem::take(&mut block.raw[1]),
-                                    block.starts[1],
-                                    counts[1],
-                                    sector.starts[1].saturating_add(sector.samples[1]),
-                                ))?;
-                            }
-                            // Always collect the concurrent result before returning an error,
-                            // so the worker cannot remain blocked on its rendezvous send.
-                            let first = batch1.read(
-                                &mut r1,
-                                &mut block.raw[0],
-                                block.starts[0],
-                                counts[0],
-                                sector.starts[0].saturating_add(sector.samples[0]),
-                                bits[0],
-                            );
-                            let second = if concurrent {
-                                reply_rx.recv()?.map(|(buf, bytes_read)| {
-                                    block.raw[1] = buf;
-                                    bytes_read
-                                })
-                            } else {
-                                batch2.read(
-                                    serial_r2.as_mut().unwrap(),
-                                    &mut block.raw[1],
-                                    block.starts[1],
-                                    counts[1],
-                                    sector.starts[1].saturating_add(sector.samples[1]),
-                                    bits[1],
+                                    fft,
+                                    bits,
                                 )
                             };
-                            let bytes_read = [first?, second?];
-                            block.read_s = read_start.elapsed().as_secs_f64();
-                            let hist_start =
-                                histograms.iter().any(Option::is_some).then(Instant::now);
-                            for ant in 0..2 {
-                                if let Some(histogram) = &mut histograms[ant] {
-                                    let raw = &block.raw[ant][..bytes_read[ant]];
-                                    let valid = histogram
-                                        .plan
-                                        .histogram_samples(raw.len())
-                                        .min(counts[ant] as usize);
-                                    let ratio = fft[ant] / output_fft;
-                                    for (i, delay) in block.delays.iter().enumerate() {
-                                        let shift = if ant == 0 { delay.int1 } else { delay.int2 };
-                                        let raw_start = i as i128 * fft[ant] as i128
-                                            + block.offsets[ant]
-                                            - shift as i128;
-                                        let frame_start = sector
-                                            .integration
-                                            .frame_start_sample(frame + i, output_fft)
-                                            * ratio as u64;
-                                        let frame_samples = if i + 1 == nf {
-                                            last_samples * ratio
-                                        } else {
-                                            fft[ant]
-                                        };
-                                        histogram.add_frame(
-                                            raw,
-                                            valid,
-                                            raw_start,
-                                            frame_start,
-                                            frame_samples,
-                                        )?;
-                                    }
-                                    if si + 1 == sectors.len() && frame + nf == frames {
-                                        histogram.finish()?;
+                            if !parallel_prep.load(Ordering::Relaxed) {
+                                // Drain an outstanding pair before reverting to
+                                // inline input, so no frames overtake older ones.
+                                if let Some(prior) = previous.take() {
+                                    if !publish(prior, &mut queue_wait)? {
+                                        return Ok(());
                                     }
                                 }
+                                if let Some(mut planned) = current.take() {
+                                    read(&mut planned)?;
+                                    if !publish(planned, &mut queue_wait)? {
+                                        return Ok(());
+                                    }
+                                }
+                                let mut request = plan();
+                                read(&mut request)?;
+                                if !publish(request, &mut queue_wait)? {
+                                    return Ok(());
+                                }
+                                continue;
                             }
-                            block.histogram_s =
-                                hist_start.map_or(0.0, |t| t.elapsed().as_secs_f64());
-                            producer_ready_frames.fetch_add(block.delays.len(), Ordering::Release);
-                            let waiting = Instant::now();
-                            if ready_tx.send(Ok(block)).is_err() {
+                            let Some(mut request) = current.take() else {
+                                current = Some(plan());
+                                continue;
+                            };
+                            // Three slots are held here (previous, current, next).
+                            // With depth + 2 slots, publishing the previous block
+                            // always has a free queue entry, even at depth one.
+                            let prepare = || -> Result<_, DynError> {
+                                if let Some(block) = previous.take() {
+                                    if !publish(block, &mut queue_wait)? {
+                                        return Ok(None);
+                                    }
+                                }
+                                Ok(Some(plan()))
+                            };
+                            // If compute already has queued input, leave its workers
+                            // alone and do this round's preparation on the I/O CPU.
+                            current = if producer_ready_frames.load(Ordering::Acquire) == 0 {
+                                overlap_read(&mut request, &mut read, prepare)?
+                            } else {
+                                let next = prepare()?;
+                                read(&mut request)?;
+                                next
+                            };
+                            if current.is_none() {
                                 return Ok(());
                             }
-                            queue_wait += waiting.elapsed();
-                            produced.fetch_add(1, Ordering::Relaxed);
+                            previous = Some(request);
                         }
+                    }
+                    // Drain in observation order, including one-block scans.
+                    if let Some(block) = previous {
+                        if !publish(block, &mut queue_wait)? {
+                            return Ok(());
+                        }
+                    }
+                    if let Some(mut last) = current {
+                        read(&mut last)?;
+                        publish(last, &mut queue_wait)?;
                     }
                     Ok(())
                 })
@@ -563,6 +723,7 @@ impl Pipeline {
             queue_wait
         });
         Self {
+            share_preparation,
             prefilled: VecDeque::new(),
             depth,
             ready_frames,
@@ -594,6 +755,10 @@ impl Pipeline {
 
     pub fn ready_frames(&self) -> usize {
         self.ready_frames.load(Ordering::Acquire)
+    }
+
+    pub fn share_preparation(&self, enabled: bool) {
+        self.share_preparation.store(enabled, Ordering::Relaxed);
     }
 
     pub fn recv(&mut self) -> Result<Block, DynError> {
@@ -646,6 +811,37 @@ mod tests {
     use super::*;
     use crate::utils::{build_decode_plan, decode_block_into_with_plan};
     use crate::{decode_shifted_frame_from_chunk, DecodeWindowScratch};
+
+    #[test]
+    fn raw_read_and_preparation_can_progress_together() {
+        // Both operations have to start before either can finish.
+        let (read_tx, read_rx) = mpsc::channel();
+        let (prep_tx, prep_rx) = mpsc::channel();
+        let mut request = ReadRequest {
+            block: Block::empty(),
+            counts: [0; 2],
+            bytes_read: [0; 2],
+        };
+        let timeout = std::time::Duration::from_secs(5);
+        overlap_read(
+            &mut request,
+            |request| {
+                let t = Instant::now();
+                read_tx.send(())?;
+                prep_rx.recv_timeout(timeout)?;
+                request.block.read_s = t.elapsed().as_secs_f64();
+                Ok(())
+            },
+            move || {
+                prep_tx.send(())?;
+                read_rx.recv_timeout(timeout)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(request.block.overlap_s > 0.0);
+        assert!(request.block.overlap_s <= request.block.read_s);
+    }
 
     #[test]
     fn read_offsets_remain_wide_until_the_delay_is_applied() {
@@ -747,9 +943,16 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("input.raw");
         std::fs::write(&file, vec![0x39_u8; 4096]).unwrap();
-        for concurrent in [false, true] {
+        let shuffle: Vec<_> = (0..32).map(|i| i ^ 1).collect();
+        let plan = Arc::new(build_decode_plan(2, &shuffle, &[-1.5, -0.5, 0.5, 1.5]).unwrap());
+        let mut reference = None;
+        for (preparation, concurrent) in input_modes() {
             for depth in [1, 4, 40] {
                 let paths = [file.clone(), file.clone()];
+                let path = root.join(format!("stats-{preparation}-{concurrent}-{depth}.txt"));
+                let histogram =
+                    BitHistogram::create(path.clone(), plan.clone(), 8192.0, (946_684_800, 0))
+                        .unwrap();
                 let (done_tx, done_rx) = mpsc::channel();
                 thread::spawn(move || {
                     let mut p = Pipeline::start(
@@ -778,8 +981,9 @@ mod tests {
                         concurrent,
                         128,
                         None,
+                        preparation,
                         Arc::new(AtomicUsize::new(0)),
-                        [None, None],
+                        [Some(histogram), None],
                     );
                     let (frames, bytes) = p.prefill().unwrap();
                     assert_eq!(frames, (depth * 3).min(100));
@@ -789,6 +993,13 @@ mod tests {
                     while next < 100 {
                         let block = p.recv().unwrap();
                         assert_eq!(block.frame, next);
+                        if next == 21 || next == 60 {
+                            p.share_preparation(if next == 21 {
+                                !preparation
+                            } else {
+                                preparation
+                            });
+                        }
                         next += block.delays.len();
                         p.recycle(block);
                     }
@@ -800,6 +1011,8 @@ mod tests {
                 done_rx
                     .recv_timeout(Duration::from_secs(10))
                     .expect("prefill/refill deadlocked");
+                let stats = std::fs::read(path).unwrap();
+                assert_eq!(reference.get_or_insert_with(|| stats.clone()), &stats);
             }
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -905,6 +1118,12 @@ mod tests {
             }
         }
     }
+    fn input_modes() -> impl Iterator<Item = (bool, bool)> {
+        [false, true]
+            .into_iter()
+            .flat_map(|mode| [(mode, false), (mode, true)])
+    }
+
     #[test]
     fn cancellation_releases_blocked_readers_and_open_errors_propagate() {
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -919,7 +1138,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("samples.raw");
         std::fs::write(&file, vec![0_u8; 4096]).unwrap();
-        for concurrent in [false, true] {
+        for (preparation, concurrent) in input_modes() {
             for consume in [false, true] {
                 let paths = [file.clone(), file.clone()];
                 let (done_tx, done_rx) = mpsc::channel();
@@ -950,6 +1169,7 @@ mod tests {
                         concurrent,
                         128,
                         None,
+                        preparation,
                         Arc::new(AtomicUsize::new(0)),
                         [None, None],
                     );
@@ -991,6 +1211,7 @@ mod tests {
                 concurrent,
                 128,
                 None,
+                preparation,
                 Arc::new(AtomicUsize::new(0)),
                 [None, None],
             );

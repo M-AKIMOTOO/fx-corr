@@ -1,5 +1,45 @@
 //! Limit simultaneous FFT jobs using completed input and compute windows.
 //! This is a throughput headroom policy, not a measurement of disk hardware speed.
+
+/// Decide whether lending one pool worker to input preparation can pay for
+/// the lost FFT parallelism. Evaluate complete windows so isolated cache
+/// misses and short chunks at sector boundaries do not cause a switch.
+#[derive(Default)]
+pub(crate) struct InputBalance {
+    pub shared: bool,
+    chunks: usize,
+    compute: f64,
+    wait: f64,
+    serial_input: f64,
+}
+
+impl InputBalance {
+    pub fn observe(&mut self, workers: usize, serial_input: f64, compute: f64, wait: f64) -> bool {
+        if workers < 2 {
+            return false;
+        }
+        self.chunks += 1;
+        self.compute += compute;
+        self.wait += wait;
+        self.serial_input += serial_input;
+        if self.chunks < 8 || self.compute + self.wait < 0.1 {
+            return false;
+        }
+        // At W workers the ideal extra compute time from using W-1 is C/(W-1).
+        // Once sharing, use the unoverlapped input cost to detect fast input.
+        let shared = if self.shared {
+            self.serial_input >= 0.85 * self.compute || self.wait > self.compute * 0.05
+        } else {
+            self.wait > self.compute / (workers - 1) as f64 && self.serial_input > self.compute
+        };
+        let changed = shared != self.shared;
+        *self = Self {
+            shared,
+            ..Self::default()
+        };
+        changed
+    }
+}
 pub struct Balance {
     max: usize,
     active: usize,
@@ -85,6 +125,32 @@ impl Balance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_uses_only_spare_capacity_and_returns_it_on_fast_input() {
+        let mut policy = InputBalance::default();
+        for _ in 0..20 {
+            policy.observe(1, 0.03, 0.01, 0.02);
+        }
+        assert!(!policy.shared);
+        for _ in 0..8 {
+            policy.observe(9, 0.01, 0.02, 0.0);
+        }
+        assert!(!policy.shared);
+        for _ in 0..8 {
+            policy.observe(9, 0.024, 0.012, 0.012);
+        }
+        assert!(policy.shared);
+        // Removing the wait is the goal, not a reason to disable overlap.
+        for _ in 0..8 {
+            policy.observe(9, 0.024, 0.014, 0.0);
+        }
+        assert!(policy.shared);
+        for _ in 0..8 {
+            policy.observe(9, 0.004, 0.014, 0.0);
+        }
+        assert!(!policy.shared);
+    }
 
     #[test]
     fn follows_slow_input_then_recovers_when_input_speeds_up() {

@@ -65,7 +65,7 @@ time yi-corr --sc test.xml --raw raw --cor cor-pinned --cpu 10
 time yi-corr --sc test.xml --raw raw --cor cor-unpinned --cpu 10 --no-affinity
 ```
 
-Both runs use nine compute workers. With `--no-affinity`, workers, input
+Both runs use a pool of nine compute workers. With `--no-affinity`, workers, input
 readers, and output processing can run anywhere within the inherited OS CPU
 mask (for example, a `taskset` or cpuset restriction). `--cpu` then controls
 the worker count, not a fixed CPU set; no physical CPU is reserved for I/O.
@@ -95,6 +95,15 @@ registry does not exclude other applications from these CPUs. SMT execution
 resources, disk, memory bandwidth and power/thermal limits remain shared
 resources. See
 [CPU affinity and concurrent execution](docs/fx-corr-affinity.md).
+
+Both programs automatically overlap RAW reads with input preparation when
+compute workers spend enough time waiting for data. With `--cpu 10`, the
+reader stays on its I/O CPU. One of the nine pool workers can prepare the
+next delay window and collect the previous block's bit statistics while
+up to eight workers process FFTs. All nine can return to FFTs when the input
+speeds up. With one or two CPUs, the reader always handles preparation.
+The same packed buffers are reused throughout. Look for `Input preparation:`
+and `RAW read/preparation overlap` in the detailed log.
 
 For either program, add `--cpu-auto` to adapt the number of simultaneous
 compute jobs to measured input supply. `--cpu N` remains the total CPU limit,
@@ -438,7 +447,7 @@ USB sideband 指定ではない。
 | `--raw DIR` | 入力 raw directory |
 | `--output DIR` | raw、meta、diagnostic の出力先 |
 | `--phased-name NAME` | 仮想局名。default `YAMAGU66` |
-| `--cpu N` | I/O 用1論理CPUを含む総数。計算は N−1、N=1 は共用 |
+| `--cpu N` | I/O 用1論理CPUを含む総数。通常は計算に N−1、入力待ちが続くと1個を準備に回す。N=1 は共用 |
 | `--cpu-auto` | 入力待ちに応じて同時計算数を調整。CPU の予約数は維持。 `--buffer-seconds` と併用不可 |
 | `--no-affinity` | 計算 worker 数を維持し、CPU 固定・プロセス間 CPU 予約を解除。OS の許可 CPU 集合内で実行 |
 | `--chunk-frames N` | 内部読み込み単位。XML の積算時間とは独立。既定は2局合計約8 MiB、長い FFT では約16 MiB まで拡大 |
@@ -2853,6 +2862,7 @@ state.
 
 | Version | Summary |
 |---|---|
+| `4.2.2` | Automatically overlaps RAW reads with delay preparation and bit statistics when input waits make the extra compute parallelism worthwhile, and returns that worker to FFT processing when input is fast. Reports the measured overlap time. |
 | `4.2.1` | Keeps yi-corr run logs readable during processing and after interruption, adds per-scan compute/input-wait timings to the console, and reports scans without complete FFT frames. |
 | `4.2.0` | Adds dynamic worker distribution for correlation and phased-array synthesis, and extends `--cpu-auto` to phased-array runs. Reduces FFT working memory and input chunk size, speeds up retained-band FFTs, packed histograms, voltage summation and quantization, and reports reader/compute queue waits. |
 | `4.1.0` | Adds delay- and fringe-corrected phased-array voltage synthesis with metadata for downstream VLBI correlation. Preserves exact requested observation intervals for unequal-rate inputs by processing partial final FFT frames and normalizing by valid samples. |

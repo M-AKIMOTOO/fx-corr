@@ -8515,6 +8515,7 @@ fn run_once_prepared(
             }
             println!("[info] Bit histograms: {}", dir.display());
         }
+        let mut input_balance = cpu_balance::InputBalance::default();
         let mut reader_pipeline = input_pipeline::Pipeline::start(
             [a1p.clone(), a2p.clone()],
             [bit1, bit2],
@@ -8526,6 +8527,7 @@ fn run_once_prepared(
             args.usb,
             args.read_batch_mib as usize * 1024 * 1024,
             reader_core,
+            input_balance.shared,
             Arc::clone(&synth_produced_chunks),
             histograms,
         );
@@ -8633,6 +8635,7 @@ fn run_once_prepared(
         let mut synth_queue_hwm = 0usize;
         let mut timing_delay_s = 0.0_f64;
         let mut timing_input_read_s = 0.0_f64;
+        let mut timing_overlap_s = 0.0_f64;
         let mut timing_histogram_s = 0.0_f64;
         let mut timing_recv_wait_s = 0.0_f64;
         let mut timing_compute_s = 0.0_f64;
@@ -8835,6 +8838,7 @@ fn run_once_prepared(
             let frame_delays = &block.delays;
             timing_delay_s += block.delay_s;
             timing_input_read_s += block.read_s;
+            timing_overlap_s += block.overlap_s;
             timing_histogram_s += block.histogram_s;
             if args.debug && need_xcf_products {
                 print_delay_debug_samples(
@@ -8916,6 +8920,7 @@ fn run_once_prepared(
                 let active = cpu_balance
                     .as_ref()
                     .map_or(workers.len(), |b| b.active())
+                    .min(cpu_threads - usize::from(input_balance.shared))
                     .min(workers.len())
                     .min(nf);
                 let packed = if write_raw {
@@ -9368,9 +9373,23 @@ fn run_once_prepared(
             }
             let block_compute_s = timing_compute_start.elapsed().as_secs_f64();
             timing_compute_s += block_compute_s;
+            let serial_input = block.read_s + block.delay_s + block.histogram_s;
+            if input_balance.observe(cpu_threads, serial_input, block_compute_s, block_wait_s) {
+                reader_pipeline.share_preparation(input_balance.shared);
+                println!(
+                    "[info] Input preparation: {} at frame {} (FFT worker limit={})",
+                    if input_balance.shared {
+                        "overlap RAW reads"
+                    } else {
+                        "inline on reader"
+                    },
+                    emitted + nf,
+                    cpu_threads - usize::from(input_balance.shared),
+                );
+            }
             if let Some(balance) = &mut cpu_balance {
                 if let Some((old, new)) = balance.observe(
-                    block.read_s + block.delay_s + block.histogram_s,
+                    serial_input - block.overlap_s,
                     block_compute_s,
                     block_wait_s,
                 ) {
@@ -9639,7 +9658,7 @@ fn run_once_prepared(
                 paired_ready_capacity
             );
             println!(
-                "[info] Input delay preparation: {:.3}s (reader thread; overlaps compute)",
+                "[info] Input delay preparation: {:.3}s (overlaps compute)",
                 timing_delay_s
             );
             println!(
@@ -9648,8 +9667,11 @@ fn run_once_prepared(
                 synth_read_bytes_total as f64 / (1024.0 * 1024.0) / timing_input_read_s.max(1e-9)
             );
             if timing_histogram_s > 0.0 {
-                println!("[info] Input bit histograms: {timing_histogram_s:.3}s (reader thread; overlaps compute)");
+                println!(
+                    "[info] Input bit histograms: {timing_histogram_s:.3}s (overlaps compute)"
+                );
             }
+            println!("[info] RAW read/preparation overlap: {timing_overlap_s:.3}s (included in both input timings)");
             println!(
                 "[info] Pipeline waits: reader-queue-wait={reader_queue_wait_s:.3}s (reader waiting to hand off or reuse a buffer), recv-wait={timing_recv_wait_s:.3}s (compute waiting for input)"
             );

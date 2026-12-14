@@ -2031,7 +2031,13 @@ fn small_io_chunks_preserve_integration_and_phased_raw_with_delay_drift() {
         .unwrap();
         for phased in [false, true] {
             let mut reference = std::collections::BTreeMap::new();
-            for (run, chunk, usb) in [(0, "1000", false), (1, "3", false), (2, "3", true)] {
+            for (run, chunk, usb, parallel) in [
+                (0, "1000", false, false),
+                (1, "3", false, false),
+                (2, "3", true, false),
+                (3, "3", false, true),
+                (4, "3", true, true),
+            ] {
                 let out = root.join(format!("out-{rate}-{phased}-{run}"));
                 let mut cmd = Command::new(if phased {
                     env!("CARGO_BIN_EXE_yi-phasedarray")
@@ -2046,7 +2052,7 @@ fn small_io_chunks_preserve_integration_and_phased_raw_with_delay_drift() {
                     if phased { "--output" } else { "--cor" },
                     out.to_str().unwrap(),
                     "--cpu",
-                    "2",
+                    if parallel { "3" } else { "2" },
                     "--chunk-frames",
                     chunk,
                     "--pipeline-depth",
@@ -2064,7 +2070,16 @@ fn small_io_chunks_preserve_integration_and_phased_raw_with_delay_drift() {
                     "{}",
                     String::from_utf8_lossy(&result.stderr)
                 );
-                let products: std::collections::BTreeMap<_, _> = fs::read_dir(&out)
+                if parallel {
+                    let info = if phased {
+                        String::from_utf8(result.stdout).unwrap()
+                    } else {
+                        read_corr_info(&corr_info_paths(&out)[0])
+                    };
+                    assert!(info.contains("total=3") && info.contains("compute-threads=2"));
+                    assert!(info.contains("RAW read/preparation overlap:"));
+                }
+                let mut products: std::collections::BTreeMap<_, _> = fs::read_dir(&out)
                     .unwrap()
                     .map(|e| e.unwrap().path())
                     .filter(|p| {
@@ -2073,6 +2088,19 @@ fn small_io_chunks_preserve_integration_and_phased_raw_with_delay_drift() {
                     .map(|p| (p.file_name().unwrap().to_owned(), fs::read(&p).unwrap()))
                     .collect();
                 assert!(!products.is_empty());
+                if !phased {
+                    let histograms = fs::read_dir(out.join("bit_hist"))
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .collect::<Vec<_>>();
+                    assert_eq!(histograms.len(), 2);
+                    for path in histograms {
+                        products.insert(
+                            path.file_name().unwrap().to_owned(),
+                            fs::read(&path).unwrap(),
+                        );
+                    }
+                }
                 if run == 0 {
                     reference = products;
                 } else {
